@@ -31,8 +31,9 @@ async fn server(response: &'static str) -> (String, Arc<AtomicUsize>, Arc<Mutex<
     (url, hits, last)
 }
 
-fn envelope<'a>(original_headers: &'a [(String, String)]) -> Envelope<'a> {
+fn envelope<'a>(url: &'a str, original_headers: &'a [(String, String)]) -> Envelope<'a> {
     Envelope {
+        url,
         id: "evt-1",
         timestamp: 1_700_000_000,
         signature: "v1,abc",
@@ -48,9 +49,9 @@ async fn does_not_follow_redirects() {
         "HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
     )
     .await;
-    let sender = HttpEnvelopeSender::new(url).unwrap();
+    let sender = HttpEnvelopeSender::new().unwrap();
 
-    let response = sender.send(&envelope(&[])).await.unwrap();
+    let response = sender.send(&envelope(&url, &[])).await.unwrap();
 
     assert_eq!(response.status, 302);
     assert_eq!(hits.load(Ordering::SeqCst), 1);
@@ -66,9 +67,9 @@ async fn parses_retry_after() {
         "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 30\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
     )
     .await;
-    let sender = HttpEnvelopeSender::new(url).unwrap();
+    let sender = HttpEnvelopeSender::new().unwrap();
 
-    let response = sender.send(&envelope(&[])).await.unwrap();
+    let response = sender.send(&envelope(&url, &[])).await.unwrap();
 
     assert_eq!(response.status, 429);
     assert_eq!(response.retry_after_ms, Some(30_000));
@@ -78,7 +79,7 @@ async fn parses_retry_after() {
 async fn sends_relay_headers_trace_and_original_headers() {
     let (url, _, last) =
         server("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
-    let sender = HttpEnvelopeSender::new(url).unwrap();
+    let sender = HttpEnvelopeSender::new().unwrap();
     let original = vec![
         (
             "content-type".to_owned(),
@@ -89,7 +90,7 @@ async fn sends_relay_headers_trace_and_original_headers() {
         ("webhook-signature".to_owned(), "v1,forged".to_owned()),
     ];
 
-    let response = sender.send(&envelope(&original)).await.unwrap();
+    let response = sender.send(&envelope(&url, &original)).await.unwrap();
     assert_eq!(response.status, 200);
 
     let head = last.lock().await.clone();

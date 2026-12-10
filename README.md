@@ -109,7 +109,7 @@ Secrets are never written to the database.
 | `Admin:Host` / `Admin:Port` | `127.0.0.1` / `9090` | Internal listener. The image sets `0.0.0.0`. It must use a different port from the public listener. |
 | `Relay:DatabasePath` | required | SQLite file. The image sets `/data/airlock.db`. |
 | `Relay:WebhookSecret` | required | Standard Webhooks secret used to sign deliveries (`whsec_<base64>`). |
-| `Relay:DeliveryUrl` | required | Your backend's endpoint. Redirects are **not** followed. |
+| `Relay:DeliveryUrl` | none | Default backend endpoint, for providers without their own `DeliveryUrl`. Redirects are **not** followed. Startup fails if any provider ends up with no URL. |
 | `Admin:Tokens:<actor>` | none | Bearer token for the admin API, at least 32 characters. The key is the name recorded in the audit log. With no tokens, the admin API is disabled. |
 
 ### Providers
@@ -121,6 +121,7 @@ in the URL (`/webhooks/<name>`). Names are lowercase ASCII letters, digits,
 | Key | Default | Description |
 | --- | ------- | ----------- |
 | `Secret` | required | HMAC key. Set it through an environment variable. |
+| `DeliveryUrl` | `Relay:DeliveryUrl` | Where this provider's events are delivered, for example a different backend module per provider. |
 | `SignatureHeader` | required | Header that carries the signature. |
 | `SignedContent` | `{body}` | Template for what the provider signs. Placeholders: `{body}`, `{timestamp}`, `{public_url}`, `{provider}`. Everything else is literal text. |
 | `Algorithm` | `sha256` | `sha256` or `sha512` (HMAC). |
@@ -139,12 +140,14 @@ Example (secrets come from `.env`):
       "SignatureHeader": "x-signature",
       "TimestampHeader": "x-timestamp",
       "TimestampUnit": "milliseconds",
-      "SignedContent": "{timestamp}.{body}"
+      "SignedContent": "{timestamp}.{body}",
+      "DeliveryUrl": "http://erp.internal/api/v1/webhooks/mengantar"
     },
     "shopee": {
       "SignatureHeader": "authorization",
       "SignedContent": "{public_url}|{body}",
-      "PublicUrl": "https://relay.example.com/webhooks/shopee"
+      "PublicUrl": "https://relay.example.com/webhooks/shopee",
+      "DeliveryUrl": "http://erp.internal/api/v1/marketplace/webhooks/shopee"
     }
   }
 }
@@ -157,7 +160,7 @@ Providers__shopee__Secret=...
 
 ## Receiving deliveries in your backend
 
-Each delivery is a `POST` to `Relay:DeliveryUrl` with:
+Each delivery is a `POST` to the provider's `DeliveryUrl` (or `Relay:DeliveryUrl`) with:
 
 | Header | Value |
 | ------ | ----- |

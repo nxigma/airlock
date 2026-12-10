@@ -72,7 +72,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ),
             required(config, "Relay:DatabasePath")?,
             required(config, "Relay:WebhookSecret")?,
-            required(config, "Relay:DeliveryUrl")?,
+            config
+                .get_string("Relay:DeliveryUrl")
+                .map(|url| url.trim().to_owned())
+                .filter(|url| !url.is_empty()),
         )
     };
     if public_addr.port() == internal_addr.port() {
@@ -80,14 +83,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let registry = ProviderRegistry::from_config(public.configuration()).map_err(invalid_input)?;
+    let targets = registry
+        .delivery_targets(delivery_url)
+        .map_err(invalid_input)?;
     let admins = admin::AdminTokens::from_config(public.configuration()).map_err(invalid_input)?;
 
     let storage = Storage::open(&database_path).await?;
     let signer = WebhookSigner::from_secret(&webhook_secret)?;
-    let sender: Arc<dyn EnvelopeSender> = Arc::new(HttpEnvelopeSender::new(delivery_url)?);
+    let sender: Arc<dyn EnvelopeSender> = Arc::new(HttpEnvelopeSender::new()?);
     let metrics = MetricsRegistry::new();
     let worker = Arc::new(
-        DeliveryWorker::new(storage.clone(), signer, sender)
+        DeliveryWorker::new(storage.clone(), signer, sender, targets)
             .with_observer(services::MetricsObserver::new(metrics.clone())),
     );
 

@@ -7,6 +7,7 @@
 //! tested without a live server.
 
 mod sender;
+mod targets;
 mod worker;
 
 use thiserror::Error;
@@ -15,6 +16,7 @@ pub use sender::{
     Envelope, EnvelopeSender, HttpEnvelopeSender, ORIGINAL_HEADER_PREFIX, SendFuture, SendResponse,
     TransportError,
 };
+pub use targets::{DeliveryTargets, InvalidTarget};
 pub use worker::{AttemptRecord, DeliveryObserver, DeliveryWorker, TickReport};
 
 /// Fatal worker errors. Per-event failures are recorded on the event instead.

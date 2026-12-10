@@ -16,6 +16,8 @@ use thiserror::Error;
 /// A signed relay envelope ready to be delivered downstream.
 #[derive(Debug)]
 pub struct Envelope<'a> {
+    /// Where to deliver: the provider's target URL.
+    pub url: &'a str,
     /// `webhook-id` header value.
     pub id: &'a str,
     /// `webhook-timestamp` value, in Unix seconds.
@@ -88,42 +90,40 @@ pub trait EnvelopeSender: Send + Sync {
 }
 
 /// [`EnvelopeSender`] backed by [`reqwest`].
+///
+/// One client (and connection pool) serves every target URL.
 #[derive(Debug, Clone)]
 pub struct HttpEnvelopeSender {
     client: reqwest::Client,
-    url: String,
 }
 
 impl HttpEnvelopeSender {
-    /// Build a sender for `url` with conservative connect and request timeouts.
+    /// Build a sender with conservative connect and request timeouts.
     ///
     /// Redirects are never followed: a 301/302 would turn the POST into a
     /// body-less GET, and a 2xx to that GET would mark the event delivered
     /// although the receiver never saw it. A 3xx is returned as-is and is
     /// classified as permanent (DLQ), which surfaces a wrong `DeliveryUrl`.
-    pub fn new(url: impl Into<String>) -> Result<Self, reqwest::Error> {
+    pub fn new() -> Result<Self, reqwest::Error> {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
-        Ok(Self::with_client(client, url))
+        Ok(Self::with_client(client))
     }
 
     /// Build a sender around an existing client, e.g. one with a shared pool.
     #[must_use]
-    pub fn with_client(client: reqwest::Client, url: impl Into<String>) -> Self {
-        Self {
-            client,
-            url: url.into(),
-        }
+    pub fn with_client(client: reqwest::Client) -> Self {
+        Self { client }
     }
 }
 
 impl EnvelopeSender for HttpEnvelopeSender {
     fn send<'a>(&'a self, envelope: &'a Envelope<'_>) -> SendFuture<'a> {
         Box::pin(async move {
-            let mut request = self.client.post(&self.url);
+            let mut request = self.client.post(envelope.url);
 
             let mut content_type = "application/json";
             for (name, value) in envelope.original_headers {

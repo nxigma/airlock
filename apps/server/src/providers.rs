@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use delivery::DeliveryTargets;
 use domain::Provider;
 use rustnx::hosting::{Configuration, ConfigurationSection};
 use signing::{
@@ -21,6 +22,9 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 pub struct ProviderEntry {
     pub provider: Provider,
     pub verifier: ProviderVerifier,
+    /// Where this provider's events are delivered; `None` uses
+    /// `Relay:DeliveryUrl`.
+    pub delivery_url: Option<String>,
 }
 
 /// All configured providers, resolved by name.
@@ -60,8 +64,20 @@ impl ProviderRegistry {
             let verifier = ProviderVerifier::new(key.clone(), parse_spec(&child)?)
                 .map_err(|error| format!("Providers:{raw_name}: {error}"))?;
 
+            let delivery_url = child
+                .get_string("DeliveryUrl")
+                .map(|url| url.trim().to_owned())
+                .filter(|url| !url.is_empty());
+
             if entries
-                .insert(key.clone(), ProviderEntry { provider, verifier })
+                .insert(
+                    key.clone(),
+                    ProviderEntry {
+                        provider,
+                        verifier,
+                        delivery_url,
+                    },
+                )
                 .is_some()
             {
                 return Err(format!("duplicate provider: {key}").into());
@@ -75,6 +91,36 @@ impl ProviderRegistry {
         Ok(Self {
             entries: Arc::new(entries),
         })
+    }
+
+    /// Delivery targets: `default` (from `Relay:DeliveryUrl`) plus each
+    /// provider's own `DeliveryUrl`. Fails if a provider ends up with no URL,
+    /// or a URL is invalid.
+    pub fn delivery_targets(&self, default: Option<String>) -> Result<DeliveryTargets, BoxError> {
+        let has_default = default.is_some();
+        let mut targets =
+            DeliveryTargets::new(default).map_err(|error| format!("Relay:DeliveryUrl: {error}"))?;
+
+        let mut names: Vec<_> = self.entries.keys().collect();
+        names.sort();
+        for name in names {
+            match &self.entries[name].delivery_url {
+                Some(url) => {
+                    targets = targets
+                        .with_provider(name.as_str(), url.as_str())
+                        .map_err(|error| format!("Providers:{name}:DeliveryUrl: {error}"))?;
+                }
+                None if !has_default => {
+                    return Err(format!(
+                        "Providers:{name} has no DeliveryUrl and Relay:DeliveryUrl is not set"
+                    )
+                    .into());
+                }
+                None => {}
+            }
+        }
+
+        Ok(targets)
     }
 
     /// Resolve a provider by name, case-insensitively.
@@ -214,6 +260,50 @@ mod tests {
         assert_eq!(entry.provider.as_str(), "acme");
         assert_eq!(entry.verifier.signature_header(), "x-acme-signature");
         assert!(entry.verifier.timestamp_header().is_none());
+    }
+
+    #[test]
+    fn routes_providers_to_their_delivery_urls() {
+        let registry = registry(json!({
+            "Providers": {
+                "mengantar": { "Secret": "s1", "SignatureHeader": "x-signature" },
+                "shopee": {
+                    "Secret": "s2",
+                    "SignatureHeader": "authorization",
+                    "DeliveryUrl": "http://erp/api/v1/marketplace/webhooks/shopee"
+                }
+            }
+        }))
+        .unwrap();
+
+        let targets = registry
+            .delivery_targets(Some("http://erp/api/v1/webhooks/mengantar".into()))
+            .unwrap();
+        assert_eq!(
+            targets.resolve("mengantar"),
+            Some("http://erp/api/v1/webhooks/mengantar")
+        );
+        assert_eq!(
+            targets.resolve("shopee"),
+            Some("http://erp/api/v1/marketplace/webhooks/shopee")
+        );
+
+        // Without a default, every provider needs its own URL.
+        let error = registry.delivery_targets(None).err().unwrap().to_string();
+        assert!(error.contains("Providers:mengantar"), "{error}");
+    }
+
+    #[test]
+    fn rejects_an_invalid_delivery_url() {
+        let registry = registry(json!({
+            "Providers": {
+                "acme": { "Secret": "s", "SignatureHeader": "h", "DeliveryUrl": "not a url" }
+            }
+        }))
+        .unwrap();
+
+        let error = registry.delivery_targets(None).err().unwrap().to_string();
+        assert!(error.contains("Providers:acme:DeliveryUrl"), "{error}");
     }
 
     #[test]

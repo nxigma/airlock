@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use delivery::{
-    AttemptRecord, DeliveryObserver, DeliveryWorker, Envelope, EnvelopeSender, SendFuture,
-    SendResponse, TransportError,
+    AttemptRecord, DeliveryObserver, DeliveryTargets, DeliveryWorker, Envelope, EnvelopeSender,
+    SendFuture, SendResponse, TransportError,
 };
 use domain::{DeliveryOutcome, EventStatus, Provider, WebhookEvent};
 use signing::{WebhookSigner, WebhookVerifier};
@@ -15,8 +15,11 @@ use tokio_util::sync::CancellationToken;
 const SECRET: &str = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
 const T0: i64 = 1_700_000_000_000;
 
+const ERP_URL: &str = "http://erp.test/webhooks/relay";
+
 #[derive(Clone)]
 struct Sent {
+    url: String,
     id: String,
     timestamp: i64,
     signature: String,
@@ -57,6 +60,7 @@ impl EnvelopeSender for FakeSender {
     fn send<'a>(&'a self, envelope: &'a Envelope<'_>) -> SendFuture<'a> {
         Box::pin(async move {
             self.sent.lock().unwrap().push(Sent {
+                url: envelope.url.to_owned(),
                 id: envelope.id.to_owned(),
                 timestamp: envelope.timestamp,
                 signature: envelope.signature.to_owned(),
@@ -74,12 +78,31 @@ impl EnvelopeSender for FakeSender {
 }
 
 fn build_worker(storage: &Storage, sender: Arc<FakeSender>, now: Arc<AtomicI64>) -> DeliveryWorker {
+    build_worker_with(
+        storage,
+        sender,
+        now,
+        DeliveryTargets::new(Some(ERP_URL.to_owned())).unwrap(),
+    )
+}
+
+fn build_worker_with(
+    storage: &Storage,
+    sender: Arc<FakeSender>,
+    now: Arc<AtomicI64>,
+    targets: DeliveryTargets,
+) -> DeliveryWorker {
     let signer = WebhookSigner::from_secret(SECRET).unwrap();
-    DeliveryWorker::new(storage.clone(), signer, sender as Arc<dyn EnvelopeSender>)
-        .with_batch_size(10)
-        .with_poll_interval(Duration::from_millis(10))
-        .with_clock(move || now.load(Ordering::SeqCst))
-        .with_jitter(|| 0.0)
+    DeliveryWorker::new(
+        storage.clone(),
+        signer,
+        sender as Arc<dyn EnvelopeSender>,
+        targets,
+    )
+    .with_batch_size(10)
+    .with_poll_interval(Duration::from_millis(10))
+    .with_clock(move || now.load(Ordering::SeqCst))
+    .with_jitter(|| 0.0)
 }
 
 async fn seed(storage: &Storage, provider_event_id: &str, now_ms: i64) -> WebhookEvent {
@@ -415,4 +438,85 @@ async fn reports_every_attempt_to_the_observer() {
             (2, DeliveryOutcome::Delivered, false, Some(200)),
         ]
     );
+}
+
+fn event_for(provider: &str, id: &str) -> WebhookEvent {
+    WebhookEvent::with_default_deadline(
+        Provider::new(provider).unwrap(),
+        Some(id.to_owned()),
+        format!("{{\"id\":\"{id}\"}}").into_bytes(),
+        T0,
+    )
+}
+
+#[tokio::test]
+async fn delivers_each_provider_to_its_own_url() {
+    let storage = Storage::open_in_memory().await.unwrap();
+    let now = Arc::new(AtomicI64::new(T0));
+    storage
+        .insert_event(&event_for("mengantar", "m-1"))
+        .await
+        .unwrap();
+    storage
+        .insert_event(&event_for("shopee", "s-1"))
+        .await
+        .unwrap();
+    let sender = FakeSender::new([Ok(200), Ok(200)]);
+    let targets = DeliveryTargets::new(Some("http://erp/default".to_owned()))
+        .unwrap()
+        .with_provider("shopee", "http://erp/marketplace/shopee")
+        .unwrap();
+    let worker = build_worker_with(&storage, sender.clone(), now, targets);
+
+    worker.tick(T0).await.unwrap();
+
+    let mut urls: Vec<_> = sender
+        .sent()
+        .into_iter()
+        .map(|sent| (String::from_utf8(sent.body).unwrap(), sent.url))
+        .collect();
+    urls.sort();
+    assert_eq!(
+        urls,
+        vec![
+            (
+                r#"{"id":"m-1"}"#.to_owned(),
+                "http://erp/default".to_owned()
+            ),
+            (
+                r#"{"id":"s-1"}"#.to_owned(),
+                "http://erp/marketplace/shopee".to_owned()
+            ),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn events_without_a_target_go_to_the_dlq() {
+    let storage = Storage::open_in_memory().await.unwrap();
+    let now = Arc::new(AtomicI64::new(T0));
+    let orphan = event_for("removed", "r-1");
+    storage.insert_event(&orphan).await.unwrap();
+    let sender = FakeSender::new([]);
+    let targets = DeliveryTargets::new(None)
+        .unwrap()
+        .with_provider("mengantar", "http://erp/shipping/mengantar")
+        .unwrap();
+    let worker = build_worker_with(&storage, sender.clone(), now, targets);
+
+    let report = worker.tick(T0).await.unwrap();
+
+    assert_eq!(report.dead, 1);
+    assert!(sender.sent().is_empty());
+    assert_eq!(
+        storage.get_event(&orphan.id).await.unwrap().unwrap().status,
+        EventStatus::Dead
+    );
+    let error: Option<String> =
+        sqlx::query_scalar("SELECT error FROM delivery_logs WHERE event_id = ?")
+            .bind(orphan.id.as_str())
+            .fetch_one(storage.pool())
+            .await
+            .unwrap();
+    assert!(error.unwrap().contains("no delivery URL"));
 }

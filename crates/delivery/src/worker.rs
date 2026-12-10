@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::DeliveryError;
 use crate::sender::{Envelope, EnvelopeSender};
+use crate::targets::DeliveryTargets;
 
 type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 type Jitter = Arc<dyn Fn() -> f64 + Send + Sync>;
@@ -80,6 +81,7 @@ pub struct DeliveryWorker {
     storage: Storage,
     signer: WebhookSigner,
     sender: Arc<dyn EnvelopeSender>,
+    targets: DeliveryTargets,
     policy: RetryPolicy,
     batch_size: u32,
     poll_interval: Duration,
@@ -106,11 +108,19 @@ impl DeliveryWorker {
     /// Build a worker with production defaults: 32 events per tick, 500 ms
     /// polling, and a 5 minute stale-delivery window.
     #[must_use]
-    pub fn new(storage: Storage, signer: WebhookSigner, sender: Arc<dyn EnvelopeSender>) -> Self {
+    ///
+    /// `targets` maps each event's provider to its delivery URL.
+    pub fn new(
+        storage: Storage,
+        signer: WebhookSigner,
+        sender: Arc<dyn EnvelopeSender>,
+        targets: DeliveryTargets,
+    ) -> Self {
         Self {
             storage,
             signer,
             sender,
+            targets,
             policy: RetryPolicy::default(),
             batch_size: 32,
             poll_interval: Duration::from_millis(500),
@@ -266,12 +276,52 @@ impl DeliveryWorker {
 
     async fn deliver_one(&self, event: &WebhookEvent) -> Result<AttemptResult, DeliveryError> {
         let started_at_ms = (self.clock)();
+        let attempt = event.attempts.saturating_add(1);
+
+        // Startup checks every configured provider has a target, so this only
+        // happens for stored events whose provider was removed from config.
+        // DLQ them: they can be replayed once the provider is configured again.
+        let Some(url) = self.targets.resolve(event.provider.as_str()) else {
+            tracing::error!(
+                event_id = event.id.as_str(),
+                provider = event.provider.as_str(),
+                "no delivery URL for provider; moving event to the DLQ"
+            );
+            self.storage
+                .record_delivery(&DeliveryLog {
+                    event_id: event.id.clone(),
+                    attempt,
+                    started_at_ms,
+                    finished_at_ms: started_at_ms,
+                    outcome: DeliveryOutcome::Dead,
+                    status_code: None,
+                    error: Some(format!(
+                        "no delivery URL configured for provider {}",
+                        event.provider
+                    )),
+                })
+                .await?;
+            self.storage
+                .mark_dead(&event.id, attempt, started_at_ms)
+                .await?;
+            self.observer.on_attempt(&AttemptRecord {
+                event,
+                attempt,
+                outcome: DeliveryOutcome::Dead,
+                exhausted: false,
+                status_code: None,
+                duration_ms: 0,
+            });
+            return Ok(AttemptResult::Dead);
+        };
+
         let timestamp = started_at_ms / 1_000;
         let signature = self
             .signer
             .signature(event.id.as_str(), timestamp, &event.raw_body);
         let traceparent = event.traceparent.as_deref().and_then(child_traceparent);
         let envelope = Envelope {
+            url,
             id: event.id.as_str(),
             timestamp,
             signature: &signature,
@@ -311,7 +361,6 @@ impl DeliveryWorker {
             span.record("status", status);
         }
 
-        let attempt = event.attempts.saturating_add(1);
         let finished_at_ms = (self.clock)();
         let report = |outcome: DeliveryOutcome, exhausted: bool| {
             self.observer.on_attempt(&AttemptRecord {
