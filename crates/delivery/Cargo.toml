@@ -1,0 +1,19 @@
+[package]
+name = "delivery"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+domain = { path = "../domain" }
+signing = { path = "../signing" }
+storage = { path = "../storage" }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
+thiserror = "2"
+tokio = { version = "1", features = ["time", "sync", "macros"] }
+tokio-util = "0.7"
+tracing = "0.1"
+
+[dev-dependencies]
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "net", "io-util"] }
+tokio-util = "0.7"

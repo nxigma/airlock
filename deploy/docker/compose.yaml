@@ -1,0 +1,27 @@
+# Self-host airlock-relay.
+#
+#   cd deploy/docker
+#   mkdir -p config && cp appsettings.Production.example.json config/appsettings.Production.json
+#   cp .env.example .env        # fill in secrets
+#   docker compose up -d --build
+#
+# Add a provider: add a section under "Providers" in the config file and its
+# Providers__<name>__Secret line in .env, then `docker compose up -d`.
+
+services:
+  airlock-relay:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    image: airlock-relay:latest
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      # Put a TLS proxy (Caddy) in front; keep this on loopback.
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./config/appsettings.Production.json:/app/appsettings.Production.json:ro
+      - airlock-data:/data
+
+volumes:
+  airlock-data:

@@ -1,0 +1,8 @@
+[workspace]
+members = ["crates/*", "apps/server"]
+resolver = "3"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true

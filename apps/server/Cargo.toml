@@ -1,0 +1,16 @@
+[package]
+name = "server"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+http = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+tracing = "0.1"
+rustnx = { version = "0.9.1", features = ["web", "health-checks", "telemetry"] }
+domain = { path = "../../crates/domain" }
+signing = { path = "../../crates/signing" }
+storage = { path = "../../crates/storage" }
+delivery = { path = "../../crates/delivery" }

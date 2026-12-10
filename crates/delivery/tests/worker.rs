@@ -1,0 +1,319 @@
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use delivery::{DeliveryWorker, Envelope, EnvelopeSender, SendFuture, TransportError};
+use domain::{EventStatus, Provider, WebhookEvent};
+use signing::{WebhookSigner, WebhookVerifier};
+use storage::Storage;
+use tokio_util::sync::CancellationToken;
+
+const SECRET: &str = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
+const T0: i64 = 1_700_000_000_000;
+
+#[derive(Clone)]
+struct Sent {
+    id: String,
+    timestamp: i64,
+    signature: String,
+    body: Vec<u8>,
+}
+
+struct FakeSender {
+    responses: Mutex<VecDeque<Result<u16, TransportError>>>,
+    sent: Mutex<Vec<Sent>>,
+}
+
+impl FakeSender {
+    fn new(responses: impl IntoIterator<Item = Result<u16, TransportError>>) -> Arc<Self> {
+        Arc::new(Self {
+            responses: Mutex::new(responses.into_iter().collect()),
+            sent: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn sent(&self) -> Vec<Sent> {
+        self.sent.lock().unwrap().clone()
+    }
+}
+
+impl EnvelopeSender for FakeSender {
+    fn send<'a>(&'a self, envelope: &'a Envelope<'_>) -> SendFuture<'a> {
+        Box::pin(async move {
+            self.sent.lock().unwrap().push(Sent {
+                id: envelope.id.to_owned(),
+                timestamp: envelope.timestamp,
+                signature: envelope.signature.to_owned(),
+                body: envelope.body.to_vec(),
+            });
+            self.responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Ok(200))
+        })
+    }
+}
+
+fn build_worker(storage: &Storage, sender: Arc<FakeSender>, now: Arc<AtomicI64>) -> DeliveryWorker {
+    let signer = WebhookSigner::from_secret(SECRET).unwrap();
+    DeliveryWorker::new(storage.clone(), signer, sender as Arc<dyn EnvelopeSender>)
+        .with_batch_size(10)
+        .with_poll_interval(Duration::from_millis(10))
+        .with_clock(move || now.load(Ordering::SeqCst))
+        .with_jitter(|| 0.0)
+}
+
+async fn seed(storage: &Storage, provider_event_id: &str, now_ms: i64) -> WebhookEvent {
+    let event = WebhookEvent::with_default_deadline(
+        Provider::new("mengantar").unwrap(),
+        Some(provider_event_id.to_owned()),
+        br#"{"order_id":"ORD-1"}"#.to_vec(),
+        now_ms,
+    );
+    storage.insert_event(&event).await.unwrap();
+    event
+}
+
+#[tokio::test]
+async fn delivers_and_signs_a_valid_envelope() {
+    let storage = Storage::open_in_memory().await.unwrap();
+    let now = Arc::new(AtomicI64::new(T0));
+    let event = seed(&storage, "ORD-1", T0).await;
+    let sender = FakeSender::new([Ok(200)]);
+    let worker = build_worker(&storage, sender.clone(), now.clone());
+
+    let report = worker.tick(T0).await.unwrap();
+    assert_eq!(report.claimed, 1);
+    assert_eq!(report.delivered, 1);
+
+    let stored = storage.get_event(&event.id).await.unwrap().unwrap();
+    assert_eq!(stored.status, EventStatus::Delivered);
+    assert_eq!(stored.attempts, 1);
+
+    let sent = sender.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].id, event.id.as_str());
+    assert_eq!(sent[0].timestamp, T0 / 1_000);
+    assert_eq!(sent[0].body, event.raw_body);
+
+    let verifier = WebhookVerifier::from_secrets([SECRET]).unwrap();
+    verifier
+        .verify_at(
+            &sent[0].id,
+            &sent[0].timestamp.to_string(),
+            &sent[0].signature,
+            &sent[0].body,
+            sent[0].timestamp,
+        )
+        .unwrap();
+
+    let (outcome, status): (String, Option<i64>) =
+        sqlx::query_as("SELECT outcome, status_code FROM delivery_logs WHERE event_id = ?")
+            .bind(event.id.as_str())
+            .fetch_one(storage.pool())
+            .await
+            .unwrap();
+    assert_eq!(outcome, "delivered");
+    assert_eq!(status, Some(200));
+}
+
+#[tokio::test]
+async fn retries_server_error_then_delivers() {
+    let storage = Storage::open_in_memory().await.unwrap();
+    let now = Arc::new(AtomicI64::new(T0));
+    let event = seed(&storage, "ORD-1", T0).await;
+    let sender = FakeSender::new([Ok(500), Ok(200)]);
+    let worker = build_worker(&storage, sender.clone(), now.clone());
+
+    let report = worker.tick(T0).await.unwrap();
+    assert_eq!(report.retried, 1);
+
+    let retrying = storage.get_event(&event.id).await.unwrap().unwrap();
+    assert_eq!(retrying.status, EventStatus::Retrying);
+    assert_eq!(retrying.attempts, 1);
+    let next = retrying.next_retry_at_ms.expect("retry is scheduled");
+    assert_eq!(next, T0 + 500);
+
+    now.store(next, Ordering::SeqCst);
+    let report = worker.tick(next).await.unwrap();
+    assert_eq!(report.delivered, 1);
+
+    let delivered = storage.get_event(&event.id).await.unwrap().unwrap();
+    assert_eq!(delivered.status, EventStatus::Delivered);
+    assert_eq!(delivered.attempts, 2);
+    assert_eq!(sender.sent().len(), 2);
+}
+
+#[tokio::test]
+async fn permanent_failure_goes_dead() {
+    let storage = Storage::open_in_memory().await.unwrap();
+    let now = Arc::new(AtomicI64::new(T0));
+    let event = seed(&storage, "ORD-1", T0).await;
+    let sender = FakeSender::new([Ok(400)]);
+    let worker = build_worker(&storage, sender.clone(), now.clone());
+
+    let report = worker.tick(T0).await.unwrap();
+    assert_eq!(report.dead, 1);
+
+    let stored = storage.get_event(&event.id).await.unwrap().unwrap();
+    assert_eq!(stored.status, EventStatus::Dead);
+    assert_eq!(stored.attempts, 1);
+}
+
+#[tokio::test]
+async fn transport_timeout_is_retried_and_logged() {
+    let storage = Storage::open_in_memory().await.unwrap();
+    let now = Arc::new(AtomicI64::new(T0));
+    let event = seed(&storage, "ORD-1", T0).await;
+    let sender = FakeSender::new([Err(TransportError::Timeout)]);
+    let worker = build_worker(&storage, sender.clone(), now.clone());
+
+    let report = worker.tick(T0).await.unwrap();
+    assert_eq!(report.retried, 1);
+
+    let stored = storage.get_event(&event.id).await.unwrap().unwrap();
+    assert_eq!(stored.status, EventStatus::Retrying);
+
+    let (outcome, status, error): (String, Option<i64>, Option<String>) =
+        sqlx::query_as("SELECT outcome, status_code, error FROM delivery_logs WHERE event_id = ?")
+            .bind(event.id.as_str())
+            .fetch_one(storage.pool())
+            .await
+            .unwrap();
+    assert_eq!(outcome, "retry");
+    assert_eq!(status, None);
+    assert_eq!(error.as_deref(), Some("request timed out"));
+}
+
+#[tokio::test]
+async fn exhausted_budget_goes_dead() {
+    let storage = Storage::open_in_memory().await.unwrap();
+    let now = Arc::new(AtomicI64::new(T0));
+    let event = WebhookEvent::new(
+        Provider::new("mengantar").unwrap(),
+        Some("ORD-1".to_owned()),
+        br#"{"order_id":"ORD-1"}"#.to_vec(),
+        T0,
+        100,
+    );
+    storage.insert_event(&event).await.unwrap();
+    let sender = FakeSender::new([Ok(500)]);
+    let worker = build_worker(&storage, sender.clone(), now.clone());
+
+    let report = worker.tick(T0).await.unwrap();
+    assert_eq!(report.dead, 1);
+
+    let stored = storage.get_event(&event.id).await.unwrap().unwrap();
+    assert_eq!(stored.status, EventStatus::Dead);
+    assert_eq!(stored.attempts, 1);
+}
+
+#[tokio::test]
+async fn claims_at_most_batch_size_per_tick() {
+    let storage = Storage::open_in_memory().await.unwrap();
+    let now = Arc::new(AtomicI64::new(T0));
+    for id in ["ORD-1", "ORD-2", "ORD-3"] {
+        seed(&storage, id, T0).await;
+    }
+    let sender = FakeSender::new([Ok(200), Ok(200), Ok(200)]);
+    let worker = build_worker(&storage, sender.clone(), now.clone()).with_batch_size(2);
+
+    let first = worker.tick(T0).await.unwrap();
+    assert_eq!(first.claimed, 2);
+    assert_eq!(first.delivered, 2);
+
+    let second = worker.tick(T0).await.unwrap();
+    assert_eq!(second.claimed, 1);
+    assert_eq!(second.delivered, 1);
+}
+
+#[tokio::test]
+async fn run_stops_when_cancelled() {
+    let storage = Storage::open_in_memory().await.unwrap();
+    let now = Arc::new(AtomicI64::new(T0));
+    let sender = FakeSender::new([Ok(200)]);
+    let worker = Arc::new(build_worker(&storage, sender, now));
+
+    let token = CancellationToken::new();
+    let runner = {
+        let worker = worker.clone();
+        let token = token.clone();
+        tokio::spawn(async move { worker.run(token).await })
+    };
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    token.cancel();
+
+    let joined = tokio::time::timeout(Duration::from_secs(2), runner)
+        .await
+        .expect("worker did not stop after cancellation")
+        .expect("worker task panicked");
+    joined.unwrap();
+}
+
+#[tokio::test]
+async fn run_requeues_recent_delivering_events_on_start() {
+    let storage = Storage::open_in_memory().await.unwrap();
+    let now = Arc::new(AtomicI64::new(T0));
+    let event = seed(&storage, "evt-crash", T0).await;
+    // A previous run claimed it a moment before crashing.
+    storage.claim_due(T0, 10).await.unwrap();
+
+    let sender = FakeSender::new([Ok(200)]);
+    let worker = Arc::new(build_worker(&storage, sender.clone(), now.clone()));
+    let token = CancellationToken::new();
+    let runner = {
+        let worker = worker.clone();
+        let token = token.clone();
+        tokio::spawn(async move { worker.run(token).await })
+    };
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    token.cancel();
+    runner.await.unwrap().unwrap();
+
+    assert_eq!(sender.sent().len(), 1);
+    assert_eq!(
+        storage.get_event(&event.id).await.unwrap().unwrap().status,
+        EventStatus::Delivered
+    );
+}
+
+#[tokio::test]
+async fn run_sweeps_events_stuck_in_delivering() {
+    let storage = Storage::open_in_memory().await.unwrap();
+    let now = Arc::new(AtomicI64::new(T0));
+    let sender = FakeSender::new([]);
+    let worker = Arc::new(
+        build_worker(&storage, sender.clone(), now.clone())
+            .with_stale_after_ms(1_000)
+            .with_sweep_interval_ms(0),
+    );
+    let token = CancellationToken::new();
+    let runner = {
+        let worker = worker.clone();
+        let token = token.clone();
+        tokio::spawn(async move { worker.run(token).await })
+    };
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Claimed while the worker runs, then left behind (e.g. a failed update).
+    let event = seed(&storage, "evt-stuck", T0).await;
+    sqlx::query("UPDATE webhook_events SET status = 'DELIVERING' WHERE id = ?")
+        .bind(event.id.as_str())
+        .execute(storage.pool())
+        .await
+        .unwrap();
+    now.store(T0 + 2_000, Ordering::SeqCst);
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    token.cancel();
+    runner.await.unwrap().unwrap();
+
+    assert_eq!(
+        storage.get_event(&event.id).await.unwrap().unwrap().status,
+        EventStatus::Delivered
+    );
+}

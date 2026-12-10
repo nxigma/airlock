@@ -1,0 +1,11 @@
+# RustNX workspace layout and boundary rules.
+# Boundary enforcement is planned; this file records the intended layout.
+
+[workspace]
+name = "airlock-relay"
+apps = "apps"
+crates = "crates"
+
+[boundaries]
+# Add allowed crate-to-crate dependencies here, for example:
+# "crates/domain" = ["crates/shared"]

@@ -1,0 +1,10 @@
+target/
+**/target/
+.git/
+.env
+.env.*
+!.env.example
+*.db
+*.db-wal
+*.db-shm
+deploy/docker/config/
