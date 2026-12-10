@@ -19,4 +19,4 @@ pub use event::{EventId, WebhookEvent, dedup_value, sha256_hex};
 pub use provider::{ParseProviderError, Provider};
 pub use replay::{EmptyActor, ReplayAudit};
 pub use status::{EventStatus, ParseStatusError};
-pub use trace::child_traceparent;
+pub use trace::{child_traceparent, root_traceparent};

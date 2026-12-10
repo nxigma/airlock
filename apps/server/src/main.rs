@@ -90,17 +90,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let storage = Storage::open(&database_path).await?;
     let signer = WebhookSigner::from_secret(&webhook_secret)?;
-    let sender: Arc<dyn EnvelopeSender> = Arc::new(HttpEnvelopeSender::new()?);
+    let sender: Arc<dyn EnvelopeSender> = Arc::new(HttpEnvelopeSender::new());
     let metrics = MetricsRegistry::new();
     let worker = Arc::new(
         DeliveryWorker::new(storage.clone(), signer, sender, targets)
             .with_observer(services::MetricsObserver::new(metrics.clone())),
     );
 
-    let telemetry_options = TelemetryOptions {
-        service_name: "airlock-relay".to_string(),
-        ..TelemetryOptions::default()
-    };
+    let mut telemetry_options = TelemetryOptions::default();
+    telemetry_options.service_name = "airlock-relay".to_string();
     let telemetry = TelemetryStore::new(telemetry_options.clone());
 
     // Public listener: provider ingress only. It owns the background services

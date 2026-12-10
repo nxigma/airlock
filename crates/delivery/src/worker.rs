@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use domain::{
     DeliveryOutcome, RetryPolicy, RetrySchedule, WebhookEvent, child_traceparent, classify_failure,
-    classify_status,
+    classify_status, root_traceparent,
 };
 use signing::WebhookSigner;
 use storage::{DeliveryLog, Storage};
@@ -319,26 +319,45 @@ impl DeliveryWorker {
         let signature = self
             .signer
             .signature(event.id.as_str(), timestamp, &event.raw_body);
-        let traceparent = event.traceparent.as_deref().and_then(child_traceparent);
+        // Continue the ingest trace; an event without a usable one (stored
+        // before traces were kept) starts its own.
+        let (traceparent, parent) = match event
+            .traceparent
+            .as_deref()
+            .and_then(|parent| child_traceparent(parent).map(|child| (child, Some(parent))))
+        {
+            Some((child, parent)) => (child, parent),
+            None => (root_traceparent(), None),
+        };
         let envelope = Envelope {
             url,
             id: event.id.as_str(),
             timestamp,
             signature: &signature,
             body: &event.raw_body,
-            traceparent: traceparent.as_deref(),
+            traceparent: Some(&traceparent),
             original_headers: &event.original_headers,
         };
 
-        let trace_id = traceparent
-            .as_deref()
-            .and_then(|value| value.split('-').nth(1))
-            .unwrap_or_default();
+        // `relay.delivery` takes the child span id the receiver's traceparent
+        // descends from, so the telemetry tree reads
+        // ingest request -> relay.delivery -> http.client.
+        let trace_part = |value: Option<&str>, index: usize| {
+            value
+                .and_then(|value| value.split('-').nth(index))
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let trace_id = trace_part(Some(&traceparent), 1);
+        let span_id = trace_part(Some(&traceparent), 2);
+        let parent_span_id = trace_part(parent, 2);
         let span = tracing::info_span!(
             "relay.delivery",
             event_id = event.id.as_str(),
             provider = event.provider.as_str(),
-            trace_id = trace_id,
+            trace_id = trace_id.as_str(),
+            span_id = span_id.as_str(),
+            parent_span_id = parent_span_id.as_str(),
             status = tracing::field::Empty,
         );
         let sent = tracing::Instrument::instrument(self.sender.send(&envelope), span.clone()).await;

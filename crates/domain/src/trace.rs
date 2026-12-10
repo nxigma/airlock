@@ -28,6 +28,14 @@ pub fn child_traceparent(parent: &str) -> Option<String> {
     ))
 }
 
+/// Build a `traceparent` that starts a new, sampled trace.
+#[must_use]
+pub fn root_traceparent() -> String {
+    let trace_id = Uuid::new_v4().simple().to_string();
+    let span_id = &Uuid::new_v4().simple().to_string()[..16];
+    format!("00-{trace_id}-{span_id}-01")
+}
+
 fn is_nonzero_hex(value: &str, len: usize) -> bool {
     value.len() == len
         && value.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -39,6 +47,14 @@ mod tests {
     use super::*;
 
     const PARENT: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+
+    #[test]
+    fn root_is_a_valid_parent() {
+        let root = root_traceparent();
+        assert_eq!(root.len(), 55);
+        assert!(child_traceparent(&root).is_some(), "{root}");
+        assert_ne!(root_traceparent()[3..35], root[3..35]);
+    }
 
     #[test]
     fn keeps_trace_id_and_flags_with_a_new_span() {

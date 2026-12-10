@@ -7,7 +7,10 @@ edition = "2024"
 domain = { path = "../domain" }
 signing = { path = "../signing" }
 storage = { path = "../storage" }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
+bytes = "1"
+http = "1"
+rustnx-http = "0.10.0"
+rustnx-telemetry = "0.10.0"
 thiserror = "2"
 tokio = { version = "1", features = ["time", "sync", "macros"] }
 tokio-util = "0.7"

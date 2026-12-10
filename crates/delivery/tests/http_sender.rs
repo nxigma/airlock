@@ -49,7 +49,7 @@ async fn does_not_follow_redirects() {
         "HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
     )
     .await;
-    let sender = HttpEnvelopeSender::new().unwrap();
+    let sender = HttpEnvelopeSender::new();
 
     let response = sender.send(&envelope(&url, &[])).await.unwrap();
 
@@ -67,7 +67,7 @@ async fn parses_retry_after() {
         "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 30\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
     )
     .await;
-    let sender = HttpEnvelopeSender::new().unwrap();
+    let sender = HttpEnvelopeSender::new();
 
     let response = sender.send(&envelope(&url, &[])).await.unwrap();
 
@@ -79,7 +79,7 @@ async fn parses_retry_after() {
 async fn sends_relay_headers_trace_and_original_headers() {
     let (url, _, last) =
         server("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
-    let sender = HttpEnvelopeSender::new().unwrap();
+    let sender = HttpEnvelopeSender::new();
     let original = vec![
         (
             "content-type".to_owned(),
@@ -106,8 +106,23 @@ async fn sends_relay_headers_trace_and_original_headers() {
         head.contains("x-relay-original-webhook-signature: v1,forged"),
         "{head}"
     );
-    assert!(
-        head.contains("traceparent: 00-0af7651916cd43dd8448eb211c80319c-00f067aa0ba902b7-01"),
+    // The client sends a child span of the envelope's traceparent: same
+    // trace id and flags, a fresh span id.
+    let traceparent = head
+        .lines()
+        .find_map(|line| line.strip_prefix("traceparent: "))
+        .unwrap_or_else(|| panic!("no traceparent in {head}"));
+    let parts: Vec<&str> = traceparent.split('-').collect();
+    assert_eq!(parts.len(), 4, "{traceparent}");
+    assert_eq!(parts[1], "0af7651916cd43dd8448eb211c80319c");
+    assert_ne!(parts[2], "00f067aa0ba902b7");
+    assert_eq!(parts[2].len(), 16);
+    assert_eq!(parts[3], "01");
+    assert_eq!(
+        head.lines()
+            .filter(|line| line.starts_with("traceparent:"))
+            .count(),
+        1,
         "{head}"
     );
     assert!(

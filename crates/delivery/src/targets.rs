@@ -57,11 +57,13 @@ fn validate(url: String) -> Result<String, InvalidTarget> {
         url: url.clone(),
         reason: reason.to_owned(),
     };
-    let parsed = reqwest::Url::parse(&url).map_err(|error| invalid(&error.to_string()))?;
-    if !matches!(parsed.scheme(), "http" | "https") {
+    let parsed: http::Uri = url
+        .parse()
+        .map_err(|error: http::uri::InvalidUri| invalid(&error.to_string()))?;
+    if !matches!(parsed.scheme_str(), Some("http" | "https")) {
         return Err(invalid("scheme must be http or https"));
     }
-    if parsed.host_str().is_none() {
+    if parsed.host().is_none_or(str::is_empty) {
         return Err(invalid("missing host"));
     }
     Ok(url)
