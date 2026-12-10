@@ -1,0 +1,265 @@
+# airlock-relay
+
+A self-hosted webhook relay that sits between webhook providers and your
+backend. It verifies each provider's signature **on arrival**, stores the event
+durably in SQLite, and delivers it to your backend re-signed with
+[Standard Webhooks](https://www.standardwebhooks.com/). Delivery is retried
+with backoff and failed events go to a dead-letter queue (DLQ).
+
+> Status: early (phase 1). It runs end to end, but it has not been used in
+> production yet. See [`docs/REQUIREMENT.md`](docs/REQUIREMENT.md) for the
+> roadmap.
+
+## Why
+
+Provider signatures break as soon as a webhook passes through a queue:
+
+- **Age limits.** A provider may sign a timestamp that the receiver must check,
+  for example 5 minutes. If your backend is down longer than that, every
+  retry and every replay from a DLQ is rejected.
+- **URL-bound signatures.** Some providers sign the public callback URL. When
+  a proxy forwards to an internal host or path, the receiver can no longer
+  rebuild the signed URL.
+
+airlock-relay checks the provider signature once, while the webhook is fresh,
+and from then on signs its own envelope with a **delivery-time** timestamp.
+Retries and replays are always fresh, and your backend verifies a single format
+for every provider.
+
+```
+provider ──► airlock-relay ──────────────────────────► your backend
+             1. verify provider signature             verifies webhook-signature
+             2. store (SQLite, synchronous=FULL)      (Standard Webhooks library)
+             3. reply 200 only after commit
+             4. deliver, re-signed; retry / DLQ
+```
+
+## Features
+
+- **Config-driven providers.** Describe how a provider signs (header, HMAC
+  algorithm, encoding, signed-content template, timestamp) and it works with no
+  code. Mengantar and Shopee are covered.
+- **Durable queue.** SQLite with WAL and `synchronous=FULL`. The provider gets a
+  2xx only after the commit. Events left in flight by a crash are picked up
+  again on restart.
+- **Deduplication** by `(provider, sha256(body))`.
+- **Retries** with exponential backoff and jitter. The receiver's `Retry-After`
+  is respected, and the total budget is 24 hours before an event goes to the
+  DLQ.
+- **Standard Webhooks re-signing** (`webhook-id`, `webhook-timestamp`,
+  `webhook-signature`). The provider's original headers are forwarded as
+  `X-Relay-Original-*` for audit.
+- **Replay** from the admin API. It needs a bearer token, and every replay is
+  recorded with its actor.
+- **Observability.** Prometheus metrics, health checks (`Degraded`/`Unhealthy`
+  on backlog), and W3C trace propagation from ingress through delivery.
+- **Two listeners.** A public one for ingress only, and an internal one for
+  admin, metrics and health.
+- **Small image.** A distroless container of about 50 MB, non-root, with a
+  built-in healthcheck.
+
+## Quick start (Docker)
+
+```bash
+git clone git@github.com:nxigma/airlock.git
+cd airlock/deploy/docker
+
+mkdir -p config
+cp appsettings.Production.example.json config/appsettings.Production.json
+cp .env.example .env
+
+# Fill in .env (secrets) and config/appsettings.Production.json (providers,
+# DeliveryUrl). Generate secrets with e.g. `openssl rand -hex 32`.
+docker compose up -d --build
+```
+
+Then point each provider's webhook at
+`https://<your-domain>/webhooks/<provider>` through a TLS reverse proxy such as
+Caddy.
+
+| Port | Listener | Expose to |
+| ---- | -------- | --------- |
+| 8080 | Public: `POST /webhooks/:provider`, `GET /health/live` | The internet, through your TLS proxy |
+| 9090 | Internal: admin API, `/metrics`, `/health*`, telemetry | A private network only (VPN, Tailscale, SSH tunnel) |
+
+The compose file binds both ports to `127.0.0.1` on the host. **Never proxy
+port 9090 publicly.** Events contain personal data, and the admin API can
+re-deliver them.
+
+The database lives in the `airlock-data` volume at `/data/airlock.db`.
+
+## Configuration
+
+Settings are layered. Each layer overrides the one before it:
+
+1. `appsettings.json`, built into the image.
+2. `appsettings.Production.json`, which you mount. The environment comes from
+   `RUSTNX_ENVIRONMENT` and defaults to `Production`.
+3. Environment variables, with `__` as the section separator, for example
+   `Providers__shopee__Secret`.
+
+Keep provider shapes in the JSON file and **secrets in environment variables**.
+Secrets are never written to the database.
+
+### Server
+
+| Key | Default | Description |
+| --- | ------- | ----------- |
+| `Server:Host` / `Server:Port` | `127.0.0.1` / `8080` | Public listener. The image sets `0.0.0.0`. |
+| `Admin:Host` / `Admin:Port` | `127.0.0.1` / `9090` | Internal listener. The image sets `0.0.0.0`. It must use a different port from the public listener. |
+| `Relay:DatabasePath` | required | SQLite file. The image sets `/data/airlock.db`. |
+| `Relay:WebhookSecret` | required | Standard Webhooks secret used to sign deliveries (`whsec_<base64>`). |
+| `Relay:DeliveryUrl` | required | Your backend's endpoint. Redirects are **not** followed. |
+| `Admin:Tokens:<actor>` | none | Bearer token for the admin API, at least 32 characters. The key is the name recorded in the audit log. With no tokens, the admin API is disabled. |
+
+### Providers
+
+Each provider is a section under `Providers`, keyed by the name that appears
+in the URL (`/webhooks/<name>`). Names are lowercase ASCII letters, digits,
+`-` and `_`.
+
+| Key | Default | Description |
+| --- | ------- | ----------- |
+| `Secret` | required | HMAC key. Set it through an environment variable. |
+| `SignatureHeader` | required | Header that carries the signature. |
+| `SignedContent` | `{body}` | Template for what the provider signs. Placeholders: `{body}`, `{timestamp}`, `{public_url}`, `{provider}`. Everything else is literal text. |
+| `Algorithm` | `sha256` | `sha256` or `sha512` (HMAC). |
+| `Encoding` | `hex` | `hex` or `base64`. |
+| `TimestampHeader` | none | Header with the send time. If set, the timestamp is required and checked. |
+| `TimestampUnit` | `milliseconds` | `milliseconds` or `seconds`. |
+| `MaxAgeSecs` | `300` | Allowed clock skew for the timestamp. A negative value disables the check. |
+| `PublicUrl` | none | Exact public URL the provider calls. Required when the template uses `{public_url}`. It is taken from config and never from `X-Forwarded-*` headers. |
+
+Example (secrets come from `.env`):
+
+```json
+{
+  "Providers": {
+    "mengantar": {
+      "SignatureHeader": "x-signature",
+      "TimestampHeader": "x-timestamp",
+      "TimestampUnit": "milliseconds",
+      "SignedContent": "{timestamp}.{body}"
+    },
+    "shopee": {
+      "SignatureHeader": "authorization",
+      "SignedContent": "{public_url}|{body}",
+      "PublicUrl": "https://relay.example.com/webhooks/shopee"
+    }
+  }
+}
+```
+
+```bash
+Providers__mengantar__Secret=...
+Providers__shopee__Secret=...
+```
+
+## Receiving deliveries in your backend
+
+Each delivery is a `POST` to `Relay:DeliveryUrl` with:
+
+| Header | Value |
+| ------ | ----- |
+| `webhook-id` | Event id. It stays the same across retries and replays, so use it as an idempotency key. |
+| `webhook-timestamp` | Delivery time in Unix seconds. It is fresh on every attempt. |
+| `webhook-signature` | `v1,<base64(HMAC_SHA256(secret, "{id}.{timestamp}.{body}"))>` |
+| `content-type` | The provider's original `Content-Type`. Falls back to `application/json`. |
+| `traceparent` | W3C trace context that continues the ingress trace. |
+| `x-relay-original-<name>` | The provider's original headers. Use them for audit only. |
+
+The body is the provider's raw body, byte for byte.
+
+Verify the envelope with any [Standard Webhooks library](https://github.com/standard-webhooks/standard-webhooks),
+using the same secret as `Relay:WebhookSecret`. Only `webhook-signature` proves
+the request came from the relay. The `x-relay-original-*` headers are not
+covered by that signature.
+
+How your response is handled:
+
+| Response | Result |
+| -------- | ------ |
+| `2xx`, `409` | Delivered. Reply 2xx or 409 for duplicates you already processed. |
+| `5xx`, `408`, `429`, timeout, connection error | Retried with backoff (and `Retry-After` when given) for up to 24 hours, then sent to the DLQ. |
+| Any other `4xx`, `3xx` | Permanent failure. The event goes straight to the DLQ. |
+
+Deliveries are concurrent and not ordered. Make your handlers idempotent and
+tolerant of events arriving out of order.
+
+## API
+
+### Public listener
+
+| Method | Path | Responses |
+| ------ | ---- | --------- |
+| `POST` | `/webhooks/:provider` | `200 {"event_id", "duplicate"}`; `400` missing signature or timestamp header; `401` invalid or expired signature; `404` unknown provider |
+| `GET` | `/health/live` | `200` while the process is up |
+
+### Internal listener
+
+| Method | Path | Description |
+| ------ | ---- | ----------- |
+| `POST` | `/admin/events/:id/replay` | Puts the event back in the queue with a fresh 24h budget. Needs `Authorization: Bearer <token>`. Returns `200 {"event_id", "actor", "requested_at_ms"}`. |
+| `GET` | `/metrics` | Prometheus metrics |
+| `GET` | `/health` | All checks |
+| `GET` | `/health/ready` | Whether the database is usable |
+| `GET` | `/health/queue` | Backlog: `Degraded` after 5 minutes, `Unhealthy` after 30 minutes. Suitable for a plain HTTP monitor such as Uptime Kuma. |
+| `GET` | `/health/live` | Liveness |
+| `GET` | `/_rustnx/telemetry` | Live span stream (SSE), or a JSON snapshot with `?mode=snapshot` |
+
+```bash
+curl -X POST http://127.0.0.1:9090/admin/events/<event-id>/replay \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+### Metrics
+
+| Metric | Type |
+| ------ | ---- |
+| `airlock_ingest_total{provider,result}` (`accepted`, `duplicate`, `bad_signature`, `error`) | counter |
+| `airlock_deliveries_total{provider,outcome}` (`delivered`, `retry`, `dead`) | counter |
+| `airlock_delivery_duration_seconds` | histogram |
+| `airlock_queue_depth` | gauge |
+| `airlock_dlq_depth` | gauge |
+| `airlock_oldest_pending_age_seconds` | gauge (the main signal that the backlog is growing) |
+| `http_requests_total`, `http_requests_in_flight` | counter, gauge |
+
+Suggested alerts are listed in [`docs/REQUIREMENT.md`](docs/REQUIREMENT.md#monitoring--alert).
+
+## Operating notes
+
+- **Run a single instance per database.** On startup, the worker assumes no
+  other worker has deliveries in flight.
+- **Backups.** Litestream replication is planned but not yet bundled. Until
+  then, back up the volume, and make sure to include the `-wal` file.
+- **Secrets.** Rotating `Relay:WebhookSecret` means accepting both the old and
+  the new secret in your backend for a while. Standard Webhooks verifiers accept
+  several secrets.
+
+## Development
+
+Requires stable Rust (edition 2024). The workspace is managed with
+[RustNX](https://crates.io/crates/rustnx).
+
+```bash
+cargo fmt --all
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+
+# Run locally with apps/server/appsettings.json (development values only)
+cd apps/server && cargo run
+```
+
+| Path | Contents |
+| ---- | -------- |
+| `apps/server` | HTTP host: listeners, routes, admin auth, health, background services |
+| `crates/domain` | Pure types and rules: events, statuses, retry policy, trace context |
+| `crates/signing` | Provider verification (config-driven) and Standard Webhooks signing |
+| `crates/storage` | SQLite queue, deduplication, migrations |
+| `crates/delivery` | Delivery worker and HTTP sender |
+| `deploy/docker` | Compose file and example configuration |
+| `docs/` | Requirements and architecture decision records |
+
+## License
+
+[Apache License 2.0](LICENSE)
