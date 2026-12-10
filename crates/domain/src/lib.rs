@@ -9,6 +9,7 @@ mod event;
 mod provider;
 mod replay;
 mod status;
+mod trace;
 
 pub use delivery::{
     DEFAULT_MAX_TOTAL_MS, DeliveryFailure, DeliveryOutcome, RetryPolicy, RetrySchedule,
@@ -18,3 +19,4 @@ pub use event::{EventId, WebhookEvent, dedup_value, sha256_hex};
 pub use provider::{ParseProviderError, Provider};
 pub use replay::{EmptyActor, ReplayAudit};
 pub use status::{EventStatus, ParseStatusError};
+pub use trace::child_traceparent;

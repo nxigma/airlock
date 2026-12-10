@@ -56,6 +56,12 @@ pub struct WebhookEvent {
     pub attempts: u32,
     pub next_retry_at_ms: Option<i64>,
     pub deliver_by_ms: i64,
+    /// W3C `traceparent` of the ingress request, so delivery continues the
+    /// same trace.
+    pub traceparent: Option<String>,
+    /// Headers the provider sent, in arrival order, kept for audit and
+    /// forwarded downstream as `X-Relay-Original-*`.
+    pub original_headers: Vec<(String, String)>,
 }
 
 impl WebhookEvent {
@@ -79,7 +85,23 @@ impl WebhookEvent {
             attempts: 0,
             next_retry_at_ms: None,
             deliver_by_ms: received_at_ms.saturating_add(max_total_ms),
+            traceparent: None,
+            original_headers: Vec::new(),
         }
+    }
+
+    /// Attach the ingress request's W3C `traceparent`.
+    #[must_use]
+    pub fn with_traceparent(mut self, traceparent: impl Into<String>) -> Self {
+        self.traceparent = Some(traceparent.into());
+        self
+    }
+
+    /// Attach the provider's original request headers.
+    #[must_use]
+    pub fn with_original_headers(mut self, headers: Vec<(String, String)>) -> Self {
+        self.original_headers = headers;
+        self
     }
 
     /// Create a pending event with the default 24-hour deadline.

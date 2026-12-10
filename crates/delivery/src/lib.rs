@@ -11,8 +11,11 @@ mod worker;
 
 use thiserror::Error;
 
-pub use sender::{Envelope, EnvelopeSender, HttpEnvelopeSender, SendFuture, TransportError};
-pub use worker::{DeliveryWorker, TickReport};
+pub use sender::{
+    Envelope, EnvelopeSender, HttpEnvelopeSender, ORIGINAL_HEADER_PREFIX, SendFuture, SendResponse,
+    TransportError,
+};
+pub use worker::{AttemptRecord, DeliveryObserver, DeliveryWorker, TickReport};
 
 /// Fatal worker errors. Per-event failures are recorded on the event instead.
 #[derive(Debug, Error)]

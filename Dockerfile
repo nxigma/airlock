@@ -23,11 +23,14 @@ COPY deploy/docker/appsettings.json /app/appsettings.json
 ENV RUSTNX_ENVIRONMENT=Production \
     Server__Host=0.0.0.0 \
     Server__Port=8080 \
+    Admin__Host=0.0.0.0 \
+    Admin__Port=9090 \
     Relay__DatabasePath=/data/airlock.db
 
 USER nonroot
 VOLUME ["/data"]
-EXPOSE 8080
+# 8080: public ingress. 9090: internal admin/metrics/health; never expose publicly.
+EXPOSE 8080 9090
 
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
   CMD ["/usr/local/bin/airlock-relay", "healthcheck"]

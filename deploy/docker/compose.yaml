@@ -17,8 +17,11 @@ services:
     restart: unless-stopped
     env_file: .env
     ports:
-      # Put a TLS proxy (Caddy) in front; keep this on loopback.
+      # Public ingress (/webhooks/*). Put a TLS proxy (Caddy) in front.
       - "127.0.0.1:8080:8080"
+      # Internal: admin API, /metrics, /health*, telemetry. Reach it over a
+      # private network (VPN, Tailscale, SSH tunnel) only; never proxy it.
+      - "127.0.0.1:9090:9090"
     volumes:
       - ./config/appsettings.Production.json:/app/appsettings.Production.json:ro
       - airlock-data:/data

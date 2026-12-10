@@ -1,12 +1,18 @@
-//! airlock-relay HTTP host: provider ingress, admin replay, metrics, health.
+//! airlock-relay HTTP host.
+//!
+//! Two listeners in one process:
+//!
+//! - **public** (`Server:Host`/`Server:Port`, default `127.0.0.1:8080`):
+//!   provider ingress `POST /webhooks/:provider` and `GET /health/live`. This
+//!   is the only listener a public reverse proxy should reach.
+//! - **internal** (`Admin:Host`/`Admin:Port`, default `127.0.0.1:9090`): the
+//!   admin API, `/metrics`, `/health*` and the telemetry stream. Keep it on a
+//!   private network (VPN, Tailscale, SSH tunnel).
 //!
 //! Run from this directory so `appsettings.json` is picked up, e.g.
 //! `cargo run -p server`. Every setting can be overridden by an environment
 //! variable using `__` as the section separator, e.g.
 //! `Relay__WebhookSecret=whsec_...`.
-//!
-//! The listener binds to `Server:Host` (default `127.0.0.1`); the container
-//! image sets it to `0.0.0.0`.
 
 mod admin;
 mod health;
@@ -14,6 +20,7 @@ mod providers;
 mod routes;
 mod services;
 
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,7 +29,7 @@ use http::StatusCode;
 use rustnx::health_checks::{
     HealthCheckOptions, HealthChecksServiceCollectionExt, HealthChecksWebApplicationExt,
 };
-use rustnx::hosting::HostServiceCollectionExt;
+use rustnx::hosting::{CancellationToken, HostServiceCollectionExt, LoggingServiceCollectionExt};
 use rustnx::telemetry::{
     MetricsRegistry, TelemetryOptions, TelemetryStore, TelemetryWebApplicationExt,
 };
@@ -49,67 +56,64 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(i32::from(!probe_liveness()));
     }
 
-    let mut builder = WebApplication::builder_with_args(std::env::args().skip(1));
+    let mut public = WebApplication::builder_with_args(std::env::args().skip(1));
+    let mut internal = WebApplication::builder_with_args(std::env::args().skip(1));
 
-    let (host, port, database_path, webhook_secret, delivery_url) = {
-        let config = builder.configuration();
+    let (public_addr, internal_addr, database_path, webhook_secret, delivery_url) = {
+        let config = public.configuration();
         (
-            match config.get_string("Server:Host") {
-                Some(value) if !value.trim().is_empty() => value
-                    .trim()
-                    .parse::<std::net::IpAddr>()
-                    .map_err(|_| format!("Server:Host must be an IP address, got {value:?}"))?,
-                _ => std::net::IpAddr::from([127, 0, 0, 1]),
-            },
-            config
-                .get_string("Server:Port")
-                .and_then(|value| value.parse::<u16>().ok())
-                .unwrap_or(8080),
+            SocketAddr::new(
+                ip_setting(config, "Server:Host")?,
+                port_setting(config, "Server:Port", 8080)?,
+            ),
+            SocketAddr::new(
+                ip_setting(config, "Admin:Host")?,
+                port_setting(config, "Admin:Port", 9090)?,
+            ),
             required(config, "Relay:DatabasePath")?,
             required(config, "Relay:WebhookSecret")?,
             required(config, "Relay:DeliveryUrl")?,
         )
     };
-
-    let registry = ProviderRegistry::from_config(builder.configuration()).map_err(|error| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string())
-    })?;
-    let admins = admin::AdminTokens::from_config(builder.configuration()).map_err(|error| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string())
-    })?;
-    if !admins.is_enabled() {
-        tracing::warn!("no Admin:Tokens configured; the admin API is disabled");
+    if public_addr.port() == internal_addr.port() {
+        return Err("Server:Port and Admin:Port must differ".into());
     }
+
+    let registry = ProviderRegistry::from_config(public.configuration()).map_err(invalid_input)?;
+    let admins = admin::AdminTokens::from_config(public.configuration()).map_err(invalid_input)?;
 
     let storage = Storage::open(&database_path).await?;
     let signer = WebhookSigner::from_secret(&webhook_secret)?;
     let sender: Arc<dyn EnvelopeSender> = Arc::new(HttpEnvelopeSender::new(delivery_url)?);
-    let worker = Arc::new(DeliveryWorker::new(storage.clone(), signer, sender));
-
     let metrics = MetricsRegistry::new();
+    let worker = Arc::new(
+        DeliveryWorker::new(storage.clone(), signer, sender)
+            .with_observer(services::MetricsObserver::new(metrics.clone())),
+    );
 
-    builder
+    let telemetry_options = TelemetryOptions {
+        service_name: "airlock-relay".to_string(),
+        ..TelemetryOptions::default()
+    };
+    let telemetry = TelemetryStore::new(telemetry_options.clone());
+
+    // Public listener: provider ingress only. It owns the background services
+    // and the tracing layer, so spans from ingress and delivery reach the store.
+    public
         .services()
         .add_instance(storage.clone())
         .add_instance(registry)
-        .add_instance(admins)
         .add_instance(metrics.clone())
-        .add_instance(TelemetryStore::new(TelemetryOptions {
-            service_name: "airlock-relay".to_string(),
-            ..TelemetryOptions::default()
-        }));
-
-    builder
-        .services()
-        .add_health_checks()
-        .add_registration(health::database_check(storage.clone()))
-        .add_registration(health::queue_check(storage.clone()));
-
-    builder
+        .add_instance(telemetry_options.clone())
+        .add_instance(telemetry.clone());
+    public.services().add_tracing_layer({
+        let telemetry = telemetry.clone();
+        move || Box::new(telemetry.layer())
+    });
+    public
         .services()
         .add_background_service(move |_| Ok(services::DeliveryService::new(Arc::clone(&worker))));
-
-    builder.services().add_background_service({
+    public.services().add_background_service({
         let updater = services::MetricsUpdater::new(
             storage.clone(),
             metrics.clone(),
@@ -118,33 +122,147 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         move |_| Ok(updater.clone())
     });
 
-    let mut app = builder.try_build()?;
+    // Internal listener: admin API, metrics, health and the telemetry stream.
+    // Bind it to a private interface; never route it through the public proxy.
+    internal
+        .services()
+        .add_instance(storage.clone())
+        .add_instance(admins.clone())
+        .add_instance(metrics.clone())
+        .add_instance(telemetry_options)
+        .add_instance(telemetry);
+    internal
+        .services()
+        .add_health_checks()
+        .add_registration(health::database_check(storage.clone()))
+        .add_registration(health::queue_check(storage.clone()));
 
-    app.use_telemetry();
-    app.map_metrics("/metrics")?;
+    let mut public = public.try_build()?;
+    let mut internal = internal.try_build()?;
 
-    app.map_post("/webhooks/:provider", routes::ingest_webhook)?;
-    app.map_post("/admin/events/:id/replay", routes::replay_event)?;
+    if !admins.is_enabled() {
+        tracing::warn!("no Admin:Tokens configured; the admin API is disabled");
+    }
 
-    app.map_get("/health/live", || async {
-        Results::json(StatusCode::OK, &json!({ "status": "Healthy" }))
-    })?;
-    app.map_health_checks_with(
+    public.use_telemetry();
+    public.map_post("/webhooks/:provider", routes::ingest_webhook)?;
+    public.map_get("/health/live", live)?;
+
+    internal.map_metrics("/metrics")?;
+    internal.map_telemetry("/_rustnx/telemetry")?;
+    internal.map_post("/admin/events/:id/replay", routes::replay_event)?;
+    internal.map_get("/health/live", live)?;
+    internal.map_health_checks_with(
         "/health/ready",
         HealthCheckOptions::default().with_tag("ready"),
     )?;
-    app.map_health_checks_with(
+    internal.map_health_checks_with(
         "/health/queue",
         HealthCheckOptions::default().with_tag("queue"),
     )?;
-    app.map_health_checks("/health")?;
+    internal.map_health_checks("/health")?;
 
-    app.run((host, port)).await?;
+    let public = public.bind(public_addr).await?;
+    let internal = internal.bind(internal_addr).await?;
+    tracing::info!(
+        public = %public.local_addr(),
+        internal = %internal.local_addr(),
+        "airlock-relay listening"
+    );
+
+    // One shutdown for both listeners: a signal, or either server stopping
+    // (e.g. an error), stops the other.
+    let shutdown = CancellationToken::new();
+    tokio::spawn({
+        let shutdown = shutdown.clone();
+        async move {
+            shutdown_signal().await;
+            shutdown.cancel();
+        }
+    });
+
+    let public = tokio::spawn({
+        let shutdown = shutdown.clone();
+        async move {
+            let result = public.run_with_shutdown(shutdown.clone()).await;
+            shutdown.cancel();
+            result
+        }
+    });
+    let internal = tokio::spawn({
+        let shutdown = shutdown.clone();
+        async move {
+            let result = internal.run_with_shutdown(shutdown.clone()).await;
+            shutdown.cancel();
+            result
+        }
+    });
+
+    let (public, internal) = tokio::join!(public, internal);
+    public??;
+    internal??;
     Ok(())
 }
 
-/// `airlock-relay healthcheck`: probe `/health/live` on loopback and exit
-/// 0 when it answers 200. Lets a shell-less container image run a
+async fn live() -> rustnx::web::WebResult<rustnx::web::WebResponse> {
+    Results::json(StatusCode::OK, &json!({ "status": "Healthy" }))
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = terminate.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+fn invalid_input(error: impl std::fmt::Display) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string())
+}
+
+fn ip_setting(
+    config: &rustnx::hosting::Configuration,
+    key: &str,
+) -> Result<IpAddr, Box<dyn std::error::Error>> {
+    match config.get_string(key) {
+        Some(value) if !value.trim().is_empty() => value
+            .trim()
+            .parse::<IpAddr>()
+            .map_err(|_| format!("{key} must be an IP address, got {value:?}").into()),
+        _ => Ok(IpAddr::from([127, 0, 0, 1])),
+    }
+}
+
+fn port_setting(
+    config: &rustnx::hosting::Configuration,
+    key: &str,
+    default: u16,
+) -> Result<u16, Box<dyn std::error::Error>> {
+    match config.get_string(key) {
+        Some(value) if !value.trim().is_empty() => value
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| format!("{key} must be a port number, got {value:?}").into()),
+        _ => Ok(default),
+    }
+}
+
+/// `airlock-relay healthcheck`: probe `/health/live` on the public port over
+/// loopback and exit 0 when it answers 200. Lets a shell-less container image run a
 /// `HEALTHCHECK` without bundling curl.
 fn probe_liveness() -> bool {
     use std::io::{Read, Write};

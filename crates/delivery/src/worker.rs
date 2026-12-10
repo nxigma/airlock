@@ -4,7 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use domain::{
-    DeliveryOutcome, RetryPolicy, RetrySchedule, WebhookEvent, classify_failure, classify_status,
+    DeliveryOutcome, RetryPolicy, RetrySchedule, WebhookEvent, child_traceparent, classify_failure,
+    classify_status,
 };
 use signing::WebhookSigner;
 use storage::{DeliveryLog, Storage};
@@ -15,6 +16,32 @@ use crate::sender::{Envelope, EnvelopeSender};
 
 type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 type Jitter = Arc<dyn Fn() -> f64 + Send + Sync>;
+
+/// One finished delivery attempt, reported to a [`DeliveryObserver`].
+#[derive(Debug, Clone, Copy)]
+pub struct AttemptRecord<'a> {
+    pub event: &'a WebhookEvent,
+    /// 1-based attempt number.
+    pub attempt: u32,
+    /// Classification of this attempt.
+    pub outcome: DeliveryOutcome,
+    /// `true` when a retryable failure exhausted the budget (moved to DLQ).
+    pub exhausted: bool,
+    pub status_code: Option<u16>,
+    pub duration_ms: i64,
+}
+
+/// Hook for metrics: called after every delivery attempt. Keeps this crate
+/// free of any metrics framework.
+pub trait DeliveryObserver: Send + Sync {
+    fn on_attempt(&self, record: &AttemptRecord<'_>);
+}
+
+struct NoopObserver;
+
+impl DeliveryObserver for NoopObserver {
+    fn on_attempt(&self, _record: &AttemptRecord<'_>) {}
+}
 
 /// Outcome counters for a single [`DeliveryWorker::tick`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -60,6 +87,7 @@ pub struct DeliveryWorker {
     sweep_interval_ms: i64,
     clock: Clock,
     jitter: Jitter,
+    observer: Arc<dyn DeliveryObserver>,
 }
 
 impl std::fmt::Debug for DeliveryWorker {
@@ -90,7 +118,15 @@ impl DeliveryWorker {
             sweep_interval_ms: 60 * 1000,
             clock: Arc::new(unix_now_ms),
             jitter: Arc::new(random_jitter),
+            observer: Arc::new(NoopObserver),
         }
+    }
+
+    /// Report every delivery attempt to `observer` (e.g. for metrics).
+    #[must_use]
+    pub fn with_observer(mut self, observer: impl DeliveryObserver + 'static) -> Self {
+        self.observer = Arc::new(observer);
+        self
     }
 
     /// Override the exponential backoff policy.
@@ -234,24 +270,59 @@ impl DeliveryWorker {
         let signature = self
             .signer
             .signature(event.id.as_str(), timestamp, &event.raw_body);
+        let traceparent = event.traceparent.as_deref().and_then(child_traceparent);
         let envelope = Envelope {
             id: event.id.as_str(),
             timestamp,
             signature: &signature,
             body: &event.raw_body,
+            traceparent: traceparent.as_deref(),
+            original_headers: &event.original_headers,
         };
 
-        let (outcome, status_code, error) = match self.sender.send(&envelope).await {
-            Ok(status) => (classify_status(status), Some(status), None),
+        let trace_id = traceparent
+            .as_deref()
+            .and_then(|value| value.split('-').nth(1))
+            .unwrap_or_default();
+        let span = tracing::info_span!(
+            "relay.delivery",
+            event_id = event.id.as_str(),
+            provider = event.provider.as_str(),
+            trace_id = trace_id,
+            status = tracing::field::Empty,
+        );
+        let sent = tracing::Instrument::instrument(self.sender.send(&envelope), span.clone()).await;
+
+        let (outcome, status_code, retry_after_ms, error) = match sent {
+            Ok(response) => (
+                classify_status(response.status),
+                Some(response.status),
+                response.retry_after_ms,
+                None,
+            ),
             Err(failure) => (
                 classify_failure(failure.as_failure()),
+                None,
                 None,
                 Some(failure.to_string()),
             ),
         };
+        if let Some(status) = status_code {
+            span.record("status", status);
+        }
 
         let attempt = event.attempts.saturating_add(1);
         let finished_at_ms = (self.clock)();
+        let report = |outcome: DeliveryOutcome, exhausted: bool| {
+            self.observer.on_attempt(&AttemptRecord {
+                event,
+                attempt,
+                outcome,
+                exhausted,
+                status_code,
+                duration_ms: finished_at_ms.saturating_sub(started_at_ms),
+            });
+        };
 
         self.storage
             .record_delivery(&DeliveryLog {
@@ -270,30 +341,37 @@ impl DeliveryWorker {
                 self.storage
                     .mark_delivered(&event.id, attempt, finished_at_ms)
                     .await?;
+                report(outcome, false);
                 Ok(AttemptResult::Delivered)
             }
             DeliveryOutcome::Dead => {
                 self.storage
                     .mark_dead(&event.id, attempt, finished_at_ms)
                     .await?;
+                report(outcome, false);
                 Ok(AttemptResult::Dead)
             }
             DeliveryOutcome::Retry => {
                 let jitter = (self.jitter)();
-                match self
-                    .policy
-                    .schedule(finished_at_ms, attempt, event.deliver_by_ms, jitter)
-                {
+                match self.policy.schedule_after(
+                    finished_at_ms,
+                    attempt,
+                    event.deliver_by_ms,
+                    jitter,
+                    retry_after_ms,
+                ) {
                     RetrySchedule::RetryAt(next_retry_at_ms) => {
                         self.storage
                             .schedule_retry(&event.id, attempt, next_retry_at_ms, finished_at_ms)
                             .await?;
+                        report(outcome, false);
                         Ok(AttemptResult::Retried)
                     }
                     RetrySchedule::Exhausted => {
                         self.storage
                             .mark_dead(&event.id, attempt, finished_at_ms)
                             .await?;
+                        report(outcome, true);
                         Ok(AttemptResult::Dead)
                     }
                 }

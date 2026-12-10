@@ -1504,6 +1504,7 @@ name = "storage"
 version = "0.1.0"
 dependencies = [
  "domain",
+ "serde_json",
  "sqlx",
  "tempfile",
  "thiserror",

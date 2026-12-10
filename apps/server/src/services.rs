@@ -3,7 +3,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use delivery::DeliveryWorker;
+use delivery::{AttemptRecord, DeliveryObserver, DeliveryWorker};
+use domain::DeliveryOutcome;
 use rustnx::hosting::{BackgroundFuture, BackgroundService, CancellationToken, DiError};
 use rustnx::telemetry::MetricsRegistry;
 use storage::Storage;
@@ -30,6 +31,46 @@ impl BackgroundService for DeliveryService {
                 .await
                 .map_err(|error| DiError::Host(error.to_string()))
         })
+    }
+}
+
+/// Publishes per-attempt delivery metrics:
+/// `relaygate_deliveries_total{provider,outcome}` and
+/// `relaygate_delivery_duration_seconds`.
+#[derive(Clone)]
+pub struct MetricsObserver {
+    metrics: MetricsRegistry,
+}
+
+impl MetricsObserver {
+    pub fn new(metrics: MetricsRegistry) -> Self {
+        Self { metrics }
+    }
+}
+
+impl DeliveryObserver for MetricsObserver {
+    fn on_attempt(&self, record: &AttemptRecord<'_>) {
+        let outcome = match record.outcome {
+            DeliveryOutcome::Delivered => "delivered",
+            DeliveryOutcome::Retry if record.exhausted => "dead",
+            DeliveryOutcome::Retry => "retry",
+            DeliveryOutcome::Dead => "dead",
+        };
+        self.metrics.increment_counter(
+            "relaygate_deliveries_total",
+            "Delivery attempts to the downstream receiver by outcome",
+            &[
+                ("provider", record.event.provider.as_str()),
+                ("outcome", outcome),
+            ],
+            1,
+        );
+        // rustnx histograms take no labels yet, so latency is not per provider.
+        self.metrics.observe_histogram(
+            "relaygate_delivery_duration_seconds",
+            "Latency of delivery attempts to the downstream receiver",
+            record.duration_ms.max(0) as f64 / 1_000.0,
+        );
     }
 }
 

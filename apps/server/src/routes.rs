@@ -2,7 +2,7 @@
 
 use domain::{EventId, Provider, WebhookEvent};
 use http::StatusCode;
-use rustnx::telemetry::MetricsRegistry;
+use rustnx::telemetry::{MetricsRegistry, TraceContext};
 use rustnx::web::{FromServices, RequestContext, Results, WebResponse, WebResult};
 use serde_json::json;
 use storage::{InsertOutcome, Storage, StorageError};
@@ -12,6 +12,24 @@ use crate::providers::ProviderRegistry;
 
 const INGEST_COUNTER: &str = "relaygate_ingest_total";
 const INGEST_HELP: &str = "Inbound webhooks by provider and result";
+
+/// Headers never stored or forwarded: hop-by-hop and connection-level
+/// headers, cookies, and trace headers (the relay sends its own).
+const DROPPED_HEADERS: &[&str] = &[
+    "connection",
+    "content-length",
+    "cookie",
+    "host",
+    "keep-alive",
+    "proxy-authorization",
+    "proxy-connection",
+    "te",
+    "traceparent",
+    "tracestate",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+];
 
 /// `POST /webhooks/:provider`.
 ///
@@ -62,7 +80,32 @@ pub async fn ingest_webhook(
         ));
     }
 
-    accept(ctx.body(), &entry.provider, &storage, &metrics).await
+    let traceparent = ctx
+        .get_typed_item::<TraceContext>()
+        .map(|trace| trace.to_traceparent());
+    accept(
+        &ctx,
+        original_headers(&ctx),
+        traceparent,
+        &entry.provider,
+        &storage,
+        &metrics,
+    )
+    .await
+}
+
+/// The provider's request headers worth keeping for audit and forwarding.
+fn original_headers(ctx: &RequestContext) -> Vec<(String, String)> {
+    ctx.headers()
+        .iter()
+        .filter(|(name, _)| !DROPPED_HEADERS.contains(&name.as_str()))
+        .filter_map(|(name, value)| {
+            value
+                .to_str()
+                .ok()
+                .map(|value| (name.as_str().to_owned(), value.to_owned()))
+        })
+        .collect()
 }
 
 /// `POST /admin/events/:id/replay`.
@@ -112,17 +155,23 @@ pub async fn replay_event(
 }
 
 async fn accept(
-    body: &[u8],
+    ctx: &RequestContext,
+    headers: Vec<(String, String)>,
+    traceparent: Option<String>,
     provider: &Provider,
     storage: &Storage,
     metrics: &MetricsRegistry,
 ) -> WebResult<WebResponse> {
-    let event = WebhookEvent::with_default_deadline(
+    let mut event = WebhookEvent::with_default_deadline(
         provider.clone(),
         None,
-        body.to_vec(),
+        ctx.body().to_vec(),
         crate::unix_now_ms(),
-    );
+    )
+    .with_original_headers(headers);
+    if let Some(traceparent) = traceparent {
+        event = event.with_traceparent(traceparent);
+    }
 
     match storage.insert_event(&event).await {
         Ok(InsertOutcome::Inserted { id }) => {

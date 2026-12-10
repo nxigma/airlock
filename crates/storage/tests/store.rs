@@ -250,6 +250,66 @@ async fn queue_stats_count_delivering_events() {
 }
 
 #[tokio::test]
+async fn stores_traceparent_and_original_headers() {
+    let storage = Storage::open_in_memory().await.unwrap();
+    let headers = vec![
+        ("x-signature".to_owned(), "abc".to_owned()),
+        ("x-timestamp".to_owned(), "1700000000000".to_owned()),
+    ];
+    let event = event(Some("a"), b"a", 1_000)
+        .with_traceparent("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")
+        .with_original_headers(headers.clone());
+    storage.insert_event(&event).await.unwrap();
+
+    let stored = storage.get_event(&event.id).await.unwrap().unwrap();
+    assert_eq!(stored.traceparent, event.traceparent);
+    assert_eq!(stored.original_headers, headers);
+}
+
+#[tokio::test]
+async fn migrates_a_database_created_before_new_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.db");
+
+    // A database as the first release created it: base schema, user_version 0.
+    {
+        let pool = sqlx::SqlitePool::connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+        sqlx::raw_sql(include_str!("../src/schema.sql"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO webhook_events (id, provider, dedup_value, raw_body, received_at_ms,
+                 status, deliver_by_ms, updated_at_ms)
+             VALUES ('old-1', 'mengantar', 'd', x'7b7d', 1, 'PENDING', 2, 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+    }
+
+    let storage = Storage::open(&path).await.unwrap();
+    let old = storage
+        .get_event(&domain::EventId::from_raw("old-1"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(old.traceparent, None);
+    assert!(old.original_headers.is_empty());
+
+    // Reopening must not re-run migrations.
+    drop(storage);
+    Storage::open(&path).await.unwrap();
+}
+
+#[tokio::test]
 async fn reports_queue_stats_and_pings() {
     let storage = Storage::open_in_memory().await.unwrap();
     assert_eq!(

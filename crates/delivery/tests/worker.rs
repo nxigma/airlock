@@ -3,8 +3,11 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use delivery::{DeliveryWorker, Envelope, EnvelopeSender, SendFuture, TransportError};
-use domain::{EventStatus, Provider, WebhookEvent};
+use delivery::{
+    AttemptRecord, DeliveryObserver, DeliveryWorker, Envelope, EnvelopeSender, SendFuture,
+    SendResponse, TransportError,
+};
+use domain::{DeliveryOutcome, EventStatus, Provider, WebhookEvent};
 use signing::{WebhookSigner, WebhookVerifier};
 use storage::Storage;
 use tokio_util::sync::CancellationToken;
@@ -18,15 +21,27 @@ struct Sent {
     timestamp: i64,
     signature: String,
     body: Vec<u8>,
+    traceparent: Option<String>,
+    original_headers: Vec<(String, String)>,
 }
 
 struct FakeSender {
-    responses: Mutex<VecDeque<Result<u16, TransportError>>>,
+    responses: Mutex<VecDeque<Result<SendResponse, TransportError>>>,
     sent: Mutex<Vec<Sent>>,
 }
 
 impl FakeSender {
     fn new(responses: impl IntoIterator<Item = Result<u16, TransportError>>) -> Arc<Self> {
+        Self::with_responses(
+            responses
+                .into_iter()
+                .map(|response| response.map(SendResponse::from)),
+        )
+    }
+
+    fn with_responses(
+        responses: impl IntoIterator<Item = Result<SendResponse, TransportError>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             responses: Mutex::new(responses.into_iter().collect()),
             sent: Mutex::new(Vec::new()),
@@ -46,12 +61,14 @@ impl EnvelopeSender for FakeSender {
                 timestamp: envelope.timestamp,
                 signature: envelope.signature.to_owned(),
                 body: envelope.body.to_vec(),
+                traceparent: envelope.traceparent.map(str::to_owned),
+                original_headers: envelope.original_headers.to_vec(),
             });
             self.responses
                 .lock()
                 .unwrap()
                 .pop_front()
-                .unwrap_or(Ok(200))
+                .unwrap_or(Ok(SendResponse::from(200)))
         })
     }
 }
@@ -315,5 +332,87 @@ async fn run_sweeps_events_stuck_in_delivering() {
     assert_eq!(
         storage.get_event(&event.id).await.unwrap().unwrap().status,
         EventStatus::Delivered
+    );
+}
+
+type Attempt = (u32, DeliveryOutcome, bool, Option<u16>);
+
+#[derive(Clone, Default)]
+struct RecordingObserver(Arc<Mutex<Vec<Attempt>>>);
+
+impl DeliveryObserver for RecordingObserver {
+    fn on_attempt(&self, record: &AttemptRecord<'_>) {
+        self.0.lock().unwrap().push((
+            record.attempt,
+            record.outcome,
+            record.exhausted,
+            record.status_code,
+        ));
+    }
+}
+
+#[tokio::test]
+async fn honors_retry_after_from_the_receiver() {
+    let storage = Storage::open_in_memory().await.unwrap();
+    let now = Arc::new(AtomicI64::new(T0));
+    let event = seed(&storage, "evt-429", T0).await;
+    let sender = FakeSender::with_responses([Ok(SendResponse {
+        status: 429,
+        retry_after_ms: Some(120_000),
+    })]);
+    let worker = build_worker(&storage, sender, now);
+
+    worker.tick(T0).await.unwrap();
+
+    let stored = storage.get_event(&event.id).await.unwrap().unwrap();
+    assert_eq!(stored.status, EventStatus::Retrying);
+    // Backoff alone would be ~0.5-1s; Retry-After pushes it to 120s.
+    assert_eq!(stored.next_retry_at_ms, Some(T0 + 120_000));
+}
+
+#[tokio::test]
+async fn forwards_trace_and_original_headers() {
+    let storage = Storage::open_in_memory().await.unwrap();
+    let now = Arc::new(AtomicI64::new(T0));
+    let headers = vec![("x-signature".to_owned(), "abc".to_owned())];
+    let event = WebhookEvent::with_default_deadline(
+        Provider::new("mengantar").unwrap(),
+        Some("evt-trace".to_owned()),
+        b"{}".to_vec(),
+        T0,
+    )
+    .with_traceparent("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")
+    .with_original_headers(headers.clone());
+    storage.insert_event(&event).await.unwrap();
+    let sender = FakeSender::new([Ok(200)]);
+    let worker = build_worker(&storage, sender.clone(), now);
+
+    worker.tick(T0).await.unwrap();
+
+    let sent = &sender.sent()[0];
+    assert_eq!(sent.original_headers, headers);
+    let traceparent = sent.traceparent.as_deref().unwrap();
+    assert!(traceparent.starts_with("00-0af7651916cd43dd8448eb211c80319c-"));
+    assert!(!traceparent.contains("b7ad6b7169203331"));
+}
+
+#[tokio::test]
+async fn reports_every_attempt_to_the_observer() {
+    let storage = Storage::open_in_memory().await.unwrap();
+    let now = Arc::new(AtomicI64::new(T0));
+    seed(&storage, "evt-obs", T0).await;
+    let observer = RecordingObserver::default();
+    let sender = FakeSender::new([Ok(503), Ok(200)]);
+    let worker = build_worker(&storage, sender, now).with_observer(observer.clone());
+
+    worker.tick(T0).await.unwrap();
+    worker.tick(T0 + 60_000).await.unwrap();
+
+    assert_eq!(
+        *observer.0.lock().unwrap(),
+        vec![
+            (1, DeliveryOutcome::Retry, false, Some(503)),
+            (2, DeliveryOutcome::Delivered, false, Some(200)),
+        ]
     );
 }

@@ -19,7 +19,15 @@ use sqlx::{Row, SqlitePool};
 pub use error::StorageError;
 
 const EVENT_COLUMNS: &str = "id, provider, provider_event_id, raw_body, received_at_ms, \
-     status, attempts, next_retry_at_ms, deliver_by_ms";
+     status, attempts, next_retry_at_ms, deliver_by_ms, traceparent, original_headers";
+
+/// Schema changes after the base schema, applied in order and tracked with
+/// `PRAGMA user_version`. Append only; never edit a released step.
+const MIGRATIONS: &[&str] = &[
+    // 1: trace propagation and original provider headers.
+    "ALTER TABLE webhook_events ADD COLUMN traceparent TEXT;
+     ALTER TABLE webhook_events ADD COLUMN original_headers TEXT NOT NULL DEFAULT '[]';",
+];
 
 /// Result of inserting an inbound event.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +121,7 @@ impl Storage {
         sqlx::raw_sql(include_str!("schema.sql"))
             .execute(&pool)
             .await?;
+        migrate(&pool).await?;
         Ok(Self { pool })
     }
 
@@ -146,8 +155,8 @@ impl Storage {
             "INSERT INTO webhook_events (
                  id, provider, provider_event_id, dedup_value, raw_body,
                  received_at_ms, status, attempts, next_retry_at_ms,
-                 deliver_by_ms, updated_at_ms
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 deliver_by_ms, updated_at_ms, traceparent, original_headers
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(event.id.as_str())
         .bind(event.provider.as_str())
@@ -160,6 +169,8 @@ impl Storage {
         .bind(event.next_retry_at_ms)
         .bind(event.deliver_by_ms)
         .bind(event.received_at_ms)
+        .bind(event.traceparent.as_deref())
+        .bind(encode_headers(&event.original_headers))
         .execute(&mut *tx)
         .await?;
 
@@ -458,7 +469,36 @@ fn map_event(row: &sqlx::sqlite::SqliteRow) -> Result<WebhookEvent, StorageError
         attempts: u32::try_from(attempts).map_err(|_| StorageError::CorruptRow("attempts"))?,
         next_retry_at_ms: row.try_get("next_retry_at_ms")?,
         deliver_by_ms: row.try_get("deliver_by_ms")?,
+        traceparent: row.try_get("traceparent")?,
+        original_headers: decode_headers(&row.try_get::<String, _>("original_headers")?)?,
     })
+}
+
+async fn migrate(pool: &SqlitePool) -> Result<(), StorageError> {
+    let mut tx = pool.begin().await?;
+    let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+        .fetch_one(&mut *tx)
+        .await?;
+    let applied = usize::try_from(version.max(0)).unwrap_or(usize::MAX);
+
+    for (index, step) in MIGRATIONS.iter().enumerate().skip(applied) {
+        sqlx::raw_sql(step).execute(&mut *tx).await?;
+        // PRAGMA does not accept bound parameters.
+        sqlx::raw_sql(&format!("PRAGMA user_version = {}", index + 1))
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    tx.commit().await?;
+    Ok(())
+}
+
+fn encode_headers(headers: &[(String, String)]) -> String {
+    serde_json::to_string(headers).unwrap_or_else(|_| "[]".to_owned())
+}
+
+fn decode_headers(raw: &str) -> Result<Vec<(String, String)>, StorageError> {
+    serde_json::from_str(raw).map_err(|_| StorageError::CorruptRow("original_headers"))
 }
 
 fn ensure_found(rows_affected: u64, id: &EventId) -> Result<(), StorageError> {

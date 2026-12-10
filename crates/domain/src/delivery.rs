@@ -107,7 +107,25 @@ impl RetryPolicy {
         deliver_by_ms: i64,
         jitter: f64,
     ) -> RetrySchedule {
-        let next = now_ms.saturating_add(self.delay_ms(attempt, jitter));
+        self.schedule_after(now_ms, attempt, deliver_by_ms, jitter, None)
+    }
+
+    /// Like [`RetryPolicy::schedule`], but never sooner than `min_delay_ms`
+    /// (the receiver's `Retry-After`). The total budget still applies: a
+    /// `Retry-After` past `deliver_by_ms` exhausts the event.
+    #[must_use]
+    pub fn schedule_after(
+        self,
+        now_ms: i64,
+        attempt: u32,
+        deliver_by_ms: i64,
+        jitter: f64,
+        min_delay_ms: Option<i64>,
+    ) -> RetrySchedule {
+        let delay = self
+            .delay_ms(attempt, jitter)
+            .max(min_delay_ms.unwrap_or(0));
+        let next = now_ms.saturating_add(delay);
         if next >= deliver_by_ms {
             RetrySchedule::Exhausted
         } else {
@@ -140,6 +158,26 @@ pub fn parse_retry_after_seconds(value: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_after_sets_a_floor_but_not_past_the_budget() {
+        let policy = RetryPolicy::default();
+        // Backoff after the first failure is ~1s; Retry-After asks for 120s.
+        assert_eq!(
+            policy.schedule_after(0, 1, 1_000_000, 0.0, Some(120_000)),
+            RetrySchedule::RetryAt(120_000)
+        );
+        // A shorter Retry-After never shortens the backoff.
+        assert_eq!(
+            policy.schedule_after(0, 10, 10_000_000, 0.0, Some(1)),
+            policy.schedule(0, 10, 10_000_000, 0.0)
+        );
+        // Past the deadline the event is exhausted.
+        assert_eq!(
+            policy.schedule_after(0, 1, 60_000, 0.0, Some(120_000)),
+            RetrySchedule::Exhausted
+        );
+    }
 
     #[test]
     fn classifies_responses() {
