@@ -35,8 +35,8 @@ impl BackgroundService for DeliveryService {
 }
 
 /// Publishes per-attempt delivery metrics:
-/// `relaygate_deliveries_total{provider,outcome}` and
-/// `relaygate_delivery_duration_seconds`.
+/// `airlock_deliveries_total{provider,outcome}` and
+/// `airlock_delivery_duration_seconds`.
 #[derive(Clone)]
 pub struct MetricsObserver {
     metrics: MetricsRegistry,
@@ -57,7 +57,7 @@ impl DeliveryObserver for MetricsObserver {
             DeliveryOutcome::Dead => "dead",
         };
         self.metrics.increment_counter(
-            "relaygate_deliveries_total",
+            "airlock_deliveries_total",
             "Delivery attempts to the downstream receiver by outcome",
             &[
                 ("provider", record.event.provider.as_str()),
@@ -67,7 +67,7 @@ impl DeliveryObserver for MetricsObserver {
         );
         // rustnx histograms take no labels yet, so latency is not per provider.
         self.metrics.observe_histogram(
-            "relaygate_delivery_duration_seconds",
+            "airlock_delivery_duration_seconds",
             "Latency of delivery attempts to the downstream receiver",
             record.duration_ms.max(0) as f64 / 1_000.0,
         );
@@ -104,13 +104,13 @@ impl BackgroundService for MetricsUpdater {
                 match storage.queue_stats().await {
                     Ok(stats) => {
                         metrics.set_gauge(
-                            "relaygate_queue_depth",
+                            "airlock_queue_depth",
                             "Events awaiting delivery",
                             &[],
                             stats.depth() as f64,
                         );
                         metrics.set_gauge(
-                            "relaygate_dlq_depth",
+                            "airlock_dlq_depth",
                             "Events in the dead-letter queue",
                             &[],
                             stats.dead as f64,
@@ -122,7 +122,7 @@ impl BackgroundService for MetricsUpdater {
                             })
                             .unwrap_or(0);
                         metrics.set_gauge(
-                            "relaygate_oldest_pending_age_seconds",
+                            "airlock_oldest_pending_age_seconds",
                             "Age of the oldest undelivered event",
                             &[],
                             oldest_age_seconds as f64,

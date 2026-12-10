@@ -15,4 +15,4 @@ The project, repository, binary, and public-facing name is **airlock-relay**. Th
 
 - The name follows the workspace directory (`airlock-relay`) and does not collide with the reference repo.
 - Remaining "Relaygate" references in `REQUIREMENT.md` should be replaced the next time that document is touched.
-- Internal metric prefixes (`relaygate_*`) may be kept temporarily or renamed to `airlock_*` when metrics implementation starts; a naming decision for metrics can be recorded separately if needed.
+- Metric names use the `airlock_` prefix (renamed from `relaygate_*` on 2026-12-10, before any dashboard or alert depended on them).

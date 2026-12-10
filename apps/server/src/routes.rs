@@ -10,7 +10,7 @@ use storage::{InsertOutcome, Storage, StorageError};
 use crate::admin::{AdminTokens, AuthError};
 use crate::providers::ProviderRegistry;
 
-const INGEST_COUNTER: &str = "relaygate_ingest_total";
+const INGEST_COUNTER: &str = "airlock_ingest_total";
 const INGEST_HELP: &str = "Inbound webhooks by provider and result";
 
 /// Headers never stored or forwarded: hop-by-hop and connection-level

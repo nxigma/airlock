@@ -89,14 +89,14 @@ ERP menyusun URL dari `x-forwarded-proto`, `x-forwarded-host`, dan path request.
 
 | Metric                                           | Jenis     | Keterangan                                                           |
 | ------------------------------------------------ | --------- | -------------------------------------------------------------------- |
-| `relaygate_ingest_total{provider,result}`        | counter   | Webhook masuk (`accepted`, `duplicate`, `bad_signature`, `error`)    |
-| `relaygate_queue_depth{provider}`                | gauge     | Event yang belum terkirim                                            |
-| `relaygate_oldest_pending_age_seconds{provider}` | gauge     | Umur event tertua di antrean (**sinyal utama antrean menumpuk**)     |
-| `relaygate_dlq_depth{provider}`                  | gauge     | Jumlah event di DLQ                                                  |
-| `relaygate_deliveries_total{provider,outcome}`   | counter   | `delivered`, `retry`, `dead`                                         |
-| `relaygate_delivery_duration_seconds{provider}`  | histogram | Latensi pengiriman ke ERP                                            |
-| `relaygate_last_ingest_timestamp{provider}`      | gauge     | Kapan terakhir ada webhook masuk per provider                        |
-| `relaygate_db_size_bytes`, disk free             | gauge     | Kapasitas                                                            |
+| `airlock_ingest_total{provider,result}`        | counter   | Webhook masuk (`accepted`, `duplicate`, `bad_signature`, `error`)    |
+| `airlock_queue_depth{provider}`                | gauge     | Event yang belum terkirim                                            |
+| `airlock_oldest_pending_age_seconds{provider}` | gauge     | Umur event tertua di antrean (**sinyal utama antrean menumpuk**)     |
+| `airlock_dlq_depth{provider}`                  | gauge     | Jumlah event di DLQ                                                  |
+| `airlock_deliveries_total{provider,outcome}`   | counter   | `delivered`, `retry`, `dead`                                         |
+| `airlock_delivery_duration_seconds{provider}`  | histogram | Latensi pengiriman ke ERP                                            |
+| `airlock_last_ingest_timestamp{provider}`      | gauge     | Kapan terakhir ada webhook masuk per provider                        |
+| `airlock_db_size_bytes`, disk free             | gauge     | Kapasitas                                                            |
 
 ### Health checks (`rustnx::health_checks`)
 
@@ -108,7 +108,7 @@ ERP menyusun URL dari `x-forwarded-proto`, `x-forwarded-host`, dan path request.
 
 | Alert                         | Kondisi (contoh)                                                             | Level                                                             |
 | ----------------------------- | ---------------------------------------------------------------------------- | ----------------------------------------------------------------- |
-| **DLQ bertambah**             | `increase(relaygate_dlq_depth[10m]) > 0`                                     | Warning. **Critical untuk provider pembayaran** (Midtrans, Moota) |
+| **DLQ bertambah**             | `increase(airlock_dlq_depth[10m]) > 0`                                     | Warning. **Critical untuk provider pembayaran** (Midtrans, Moota) |
 | **Antrean menumpuk (umur)**   | `oldest_pending_age > 5m`                                                    | Warning                                                           |
 |                               | `oldest_pending_age > 30m`                                                   | Critical (ERP kemungkinan mati)                                   |
 | **Antrean menumpuk (jumlah)** | `queue_depth > 500` selama 10 menit                                          | Warning                                                           |
