@@ -230,7 +230,7 @@ curl -X POST http://127.0.0.1:9090/admin/events/<event-id>/replay \
 
 | Metric | Type |
 | ------ | ---- |
-| `airlock_ingest_total{provider,result}` (`accepted`, `duplicate`, `bad_signature`, `error`) | counter |
+| `airlock_ingest_total{provider,result}` (`accepted`, `duplicate`, `bad_signature`, `missing_header`, `error`) | counter |
 | `airlock_deliveries_total{provider,outcome}` (`delivered`, `retry`, `dead`) | counter |
 | `airlock_delivery_duration_seconds` | histogram |
 | `airlock_queue_depth` | gauge |

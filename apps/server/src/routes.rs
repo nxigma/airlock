@@ -49,6 +49,14 @@ pub async fn ingest_webhook(
     };
 
     let Some(signature) = ctx.header(entry.verifier.signature_header()) else {
+        // Counted: a proxy that drops the header (nginx drops names with
+        // underscores by default) shows up here, not as a bad signature.
+        count(&metrics, &entry.provider, "missing_header");
+        tracing::warn!(
+            provider = entry.provider.as_str(),
+            header = entry.verifier.signature_header(),
+            "rejected webhook: missing signature header"
+        );
         return Ok(Results::problem(
             StatusCode::BAD_REQUEST,
             "Bad Request",
@@ -60,6 +68,12 @@ pub async fn ingest_webhook(
         .timestamp_header()
         .and_then(|header| ctx.header(header));
     if entry.verifier.timestamp_header().is_some() && timestamp.is_none() {
+        count(&metrics, &entry.provider, "missing_header");
+        tracing::warn!(
+            provider = entry.provider.as_str(),
+            header = entry.verifier.timestamp_header().unwrap_or_default(),
+            "rejected webhook: missing timestamp header"
+        );
         return Ok(Results::problem(
             StatusCode::BAD_REQUEST,
             "Bad Request",
@@ -73,6 +87,10 @@ pub async fn ingest_webhook(
         .is_err()
     {
         count(&metrics, &entry.provider, "bad_signature");
+        tracing::warn!(
+            provider = entry.provider.as_str(),
+            "rejected webhook: invalid signature or stale timestamp"
+        );
         return Ok(Results::problem(
             StatusCode::UNAUTHORIZED,
             "Unauthorized",
@@ -176,6 +194,12 @@ async fn accept(
     match storage.insert_event(&event).await {
         Ok(InsertOutcome::Inserted { id }) => {
             count(metrics, provider, "accepted");
+            tracing::info!(
+                event_id = id.as_str(),
+                provider = provider.as_str(),
+                bytes = ctx.body().len(),
+                "accepted webhook"
+            );
             Results::json(
                 StatusCode::OK,
                 &json!({ "event_id": id.as_str(), "duplicate": false }),
@@ -183,6 +207,11 @@ async fn accept(
         }
         Ok(InsertOutcome::Duplicate { existing_id }) => {
             count(metrics, provider, "duplicate");
+            tracing::info!(
+                event_id = existing_id.as_str(),
+                provider = provider.as_str(),
+                "duplicate webhook; already stored"
+            );
             Results::json(
                 StatusCode::OK,
                 &json!({ "event_id": existing_id.as_str(), "duplicate": true }),
@@ -190,6 +219,11 @@ async fn accept(
         }
         Err(error) => {
             count(metrics, provider, "error");
+            tracing::error!(
+                provider = provider.as_str(),
+                error = %error,
+                "failed to store webhook"
+            );
             Ok(Results::problem(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Internal Server Error",

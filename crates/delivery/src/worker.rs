@@ -381,6 +381,12 @@ impl DeliveryWorker {
         }
 
         let finished_at_ms = (self.clock)();
+        let duration_ms = finished_at_ms.saturating_sub(started_at_ms);
+        // What went wrong, for the logs: the transport error or the status.
+        let reason = error
+            .clone()
+            .or_else(|| status_code.map(|status| format!("HTTP {status}")))
+            .unwrap_or_default();
         let report = |outcome: DeliveryOutcome, exhausted: bool| {
             self.observer.on_attempt(&AttemptRecord {
                 event,
@@ -388,7 +394,7 @@ impl DeliveryWorker {
                 outcome,
                 exhausted,
                 status_code,
-                duration_ms: finished_at_ms.saturating_sub(started_at_ms),
+                duration_ms,
             });
         };
 
@@ -409,6 +415,15 @@ impl DeliveryWorker {
                 self.storage
                     .mark_delivered(&event.id, attempt, finished_at_ms)
                     .await?;
+                tracing::info!(
+                    event_id = event.id.as_str(),
+                    provider = event.provider.as_str(),
+                    trace_id = trace_id.as_str(),
+                    attempt,
+                    status = status_code,
+                    duration_ms,
+                    "delivered"
+                );
                 report(outcome, false);
                 Ok(AttemptResult::Delivered)
             }
@@ -416,6 +431,14 @@ impl DeliveryWorker {
                 self.storage
                     .mark_dead(&event.id, attempt, finished_at_ms)
                     .await?;
+                tracing::error!(
+                    event_id = event.id.as_str(),
+                    provider = event.provider.as_str(),
+                    trace_id = trace_id.as_str(),
+                    attempt,
+                    reason = reason.as_str(),
+                    "receiver refused the event; moved to the DLQ"
+                );
                 report(outcome, false);
                 Ok(AttemptResult::Dead)
             }
@@ -432,6 +455,15 @@ impl DeliveryWorker {
                         self.storage
                             .schedule_retry(&event.id, attempt, next_retry_at_ms, finished_at_ms)
                             .await?;
+                        tracing::warn!(
+                            event_id = event.id.as_str(),
+                            provider = event.provider.as_str(),
+                            trace_id = trace_id.as_str(),
+                            attempt,
+                            reason = reason.as_str(),
+                            retry_in_ms = next_retry_at_ms.saturating_sub(finished_at_ms),
+                            "delivery failed; will retry"
+                        );
                         report(outcome, false);
                         Ok(AttemptResult::Retried)
                     }
@@ -439,6 +471,14 @@ impl DeliveryWorker {
                         self.storage
                             .mark_dead(&event.id, attempt, finished_at_ms)
                             .await?;
+                        tracing::error!(
+                            event_id = event.id.as_str(),
+                            provider = event.provider.as_str(),
+                            trace_id = trace_id.as_str(),
+                            attempt,
+                            reason = reason.as_str(),
+                            "delivery deadline passed; moved to the DLQ"
+                        );
                         report(outcome, true);
                         Ok(AttemptResult::Dead)
                     }

@@ -89,7 +89,7 @@ ERP menyusun URL dari `x-forwarded-proto`, `x-forwarded-host`, dan path request.
 
 | Metric                                           | Jenis     | Keterangan                                                           |
 | ------------------------------------------------ | --------- | -------------------------------------------------------------------- |
-| `airlock_ingest_total{provider,result}`        | counter   | Webhook masuk (`accepted`, `duplicate`, `bad_signature`, `error`)    |
+| `airlock_ingest_total{provider,result}`        | counter   | Webhook masuk (`accepted`, `duplicate`, `bad_signature`, `missing_header`, `error`)    |
 | `airlock_queue_depth{provider}`                | gauge     | Event yang belum terkirim                                            |
 | `airlock_oldest_pending_age_seconds{provider}` | gauge     | Umur event tertua di antrean (**sinyal utama antrean menumpuk**)     |
 | `airlock_dlq_depth{provider}`                  | gauge     | Jumlah event di DLQ                                                  |
@@ -113,6 +113,7 @@ ERP menyusun URL dari `x-forwarded-proto`, `x-forwarded-host`, dan path request.
 |                               | `oldest_pending_age > 30m`                                                   | Critical (ERP kemungkinan mati)                                   |
 | **Antrean menumpuk (jumlah)** | `queue_depth > 500` selama 10 menit                                          | Warning                                                           |
 | Lonjakan signature gagal      | `rate(ingest_total{result="bad_signature"}[10m]) > 0.1/s`                    | Warning (secret salah, atau ada yang mencoba menyerang)           |
+| Header signature hilang       | `rate(ingest_total{result="missing_header"}[10m]) > 0`                        | Warning (proxy membuang header, mis. nginx dengan underscore)    |
 | Provider diam                 | Tidak ada ingest dari provider aktif selama > N jam (sesuaikan per provider) | Warning (rute Caddy atau pengaturan webhook di provider rusak)    |
 | Relaygate down                | `/health/live` gagal                                                         | Critical (Uptime Kuma)                                            |
 | Backup tertinggal             | Litestream lag > 5 menit atau ada error replikasi                            | Critical                                                          |
