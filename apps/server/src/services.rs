@@ -1,4 +1,5 @@
-//! Background services: the delivery worker and the queue-metrics refresher.
+//! Background services: the delivery worker, the queue-metrics refresher and
+//! retention.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -136,6 +137,74 @@ impl BackgroundService for MetricsUpdater {
                 tokio::select! {
                     () = stopping_token.cancelled() => return Ok(()),
                     () = tokio::time::sleep(interval) => {}
+                }
+            }
+        })
+    }
+}
+
+/// Deletes settled events past their retention, at startup and then every
+/// `interval`.
+#[derive(Clone)]
+pub struct RetentionService {
+    storage: Storage,
+    metrics: MetricsRegistry,
+    policy: crate::retention::RetentionPolicy,
+    interval: Duration,
+}
+
+impl RetentionService {
+    pub fn new(
+        storage: Storage,
+        metrics: MetricsRegistry,
+        policy: crate::retention::RetentionPolicy,
+        interval: Duration,
+    ) -> Self {
+        Self {
+            storage,
+            metrics,
+            policy,
+            interval,
+        }
+    }
+}
+
+impl BackgroundService for RetentionService {
+    fn execute(&self, stopping_token: CancellationToken) -> BackgroundFuture {
+        let this = self.clone();
+        Box::pin(async move {
+            loop {
+                let (delivered_before, dead_before) = this.policy.cutoffs(crate::unix_now_ms());
+                match this
+                    .storage
+                    .purge_settled(delivered_before, dead_before)
+                    .await
+                {
+                    Ok(report) => {
+                        for (status, purged) in
+                            [("delivered", report.delivered), ("dead", report.dead)]
+                        {
+                            this.metrics.increment_counter(
+                                "airlock_purged_events_total",
+                                "Settled events deleted by retention",
+                                &[("status", status)],
+                                purged,
+                            );
+                        }
+                        if report.delivered + report.dead > 0 {
+                            tracing::info!(
+                                delivered = report.delivered,
+                                dead = report.dead,
+                                "retention deleted settled events"
+                            );
+                        }
+                    }
+                    Err(error) => tracing::error!(error = %error, "retention purge failed"),
+                }
+
+                tokio::select! {
+                    () = stopping_token.cancelled() => return Ok(()),
+                    () = tokio::time::sleep(this.interval) => {}
                 }
             }
         })

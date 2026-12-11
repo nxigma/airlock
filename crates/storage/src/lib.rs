@@ -27,7 +27,24 @@ const MIGRATIONS: &[&str] = &[
     // 1: trace propagation and original provider headers.
     "ALTER TABLE webhook_events ADD COLUMN traceparent TEXT;
      ALTER TABLE webhook_events ADD COLUMN original_headers TEXT NOT NULL DEFAULT '[]';",
+    // 2: retention finds settled events by when they settled.
+    // Not a partial index: SQLite cannot match one against `status = ?`.
+    "CREATE INDEX IF NOT EXISTS idx_webhook_events_status_updated
+         ON webhook_events (status, updated_at_ms);",
 ];
+
+/// Rows deleted per statement by [`Storage::purge_settled`], so one purge
+/// never holds the write lock long enough to stall ingest.
+const PURGE_BATCH: i64 = 500;
+
+/// What one [`Storage::purge_settled`] run deleted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PurgeReport {
+    /// Delivered events removed.
+    pub delivered: u64,
+    /// Dead (DLQ) events removed.
+    pub dead: u64,
+}
 
 /// Result of inserting an inbound event.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -375,6 +392,53 @@ impl Storage {
 
         tx.commit().await?;
         Ok(audit)
+    }
+
+    /// Delete settled events older than the given cutoffs, with their
+    /// delivery logs, replay audits and dedup keys (`ON DELETE CASCADE`).
+    ///
+    /// `delivered_before_ms` applies to `DELIVERED` events and
+    /// `dead_before_ms` to `DEAD` ones, both compared with the time the event
+    /// settled (`updated_at_ms`). `None` keeps that status forever. Events
+    /// still awaiting delivery are never deleted. Deletes run in batches.
+    pub async fn purge_settled(
+        &self,
+        delivered_before_ms: Option<i64>,
+        dead_before_ms: Option<i64>,
+    ) -> Result<PurgeReport, StorageError> {
+        let mut report = PurgeReport::default();
+        if let Some(cutoff) = delivered_before_ms {
+            report.delivered = self.purge_status("DELIVERED", cutoff).await?;
+        }
+        if let Some(cutoff) = dead_before_ms {
+            report.dead = self.purge_status("DEAD", cutoff).await?;
+        }
+        Ok(report)
+    }
+
+    async fn purge_status(&self, status: &str, before_ms: i64) -> Result<u64, StorageError> {
+        let mut total = 0;
+        loop {
+            let deleted = sqlx::query(
+                "DELETE FROM webhook_events WHERE id IN (
+                     SELECT id FROM webhook_events
+                     WHERE status = ? AND updated_at_ms < ?
+                     LIMIT ?
+                 )",
+            )
+            .bind(status)
+            .bind(before_ms)
+            .bind(PURGE_BATCH)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+            total += deleted;
+            // Each batch releases the single pooled connection, so ingest and
+            // the worker get their turn in between.
+            if deleted < PURGE_BATCH as u64 {
+                return Ok(total);
+            }
+        }
     }
 
     /// Return every `DELIVERING` event to `RETRYING`, due immediately.

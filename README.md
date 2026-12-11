@@ -49,6 +49,9 @@ provider ──► airlock-relay ───────────────�
 - **Standard Webhooks re-signing** (`webhook-id`, `webhook-timestamp`,
   `webhook-signature`). The provider's original headers are forwarded as
   `X-Relay-Original-*` for audit.
+- **Retention.** Events hold personal data, so delivered events are deleted
+  after 30 days and DLQ events after 90, each configurable. Events still
+  awaiting delivery are never deleted.
 - **Replay** from the admin API. It needs a bearer token, and every replay is
   recorded with its actor.
 - **Observability.** Prometheus metrics, health checks (`Degraded`/`Unhealthy`
@@ -121,6 +124,8 @@ Secrets are never written to the database.
 | `Relay:DatabasePath` | required | SQLite file. The image sets `/data/airlock.db`. |
 | `Relay:WebhookSecret` | required | Standard Webhooks secret used to sign deliveries (`whsec_<base64>`). |
 | `Relay:DeliveryUrl` | none | Default backend endpoint, for providers without their own `DeliveryUrl`. Redirects are **not** followed. Startup fails if any provider ends up with no URL. |
+| `Relay:Retention:DeliveredDays` | `30` | Days a delivered event is kept after delivery, with its delivery logs. `0` keeps it forever. |
+| `Relay:Retention:DeadDays` | `90` | Days a DLQ event is kept, so there is time to replay it. `0` keeps it forever. |
 | `Admin:Tokens:<actor>` | none | Bearer token for the admin API, at least 32 characters. The key is the name recorded in the audit log. With no tokens, the admin API is disabled. |
 
 ### Providers
@@ -236,6 +241,7 @@ curl -X POST http://127.0.0.1:9090/admin/events/<event-id>/replay \
 | `airlock_queue_depth` | gauge |
 | `airlock_dlq_depth` | gauge |
 | `airlock_oldest_pending_age_seconds` | gauge (the main signal that the backlog is growing) |
+| `airlock_purged_events_total{status}` (`delivered`, `dead`) | counter |
 | `http_requests_total`, `http_requests_in_flight` | counter, gauge |
 
 Suggested alerts are listed in [`docs/REQUIREMENT.md`](docs/REQUIREMENT.md#monitoring--alert).
@@ -246,6 +252,10 @@ Suggested alerts are listed in [`docs/REQUIREMENT.md`](docs/REQUIREMENT.md#monit
   other worker has deliveries in flight.
 - **Backups.** Litestream replication is planned but not yet bundled. Until
   then, back up the volume, and make sure to include the `-wal` file.
+- **Retention** runs at startup and then hourly, deleting in batches. Once an
+  event is deleted, the same body from the provider is accepted again as new.
+  SQLite reuses the freed pages; the file does not shrink, and should not be
+  `VACUUM`ed while Litestream replicates it.
 - **Secrets.** Rotating `Relay:WebhookSecret` means accepting both the old and
   the new secret in your backend for a while. Standard Webhooks verifiers accept
   several secrets.

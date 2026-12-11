@@ -73,7 +73,7 @@ ERP menyusun URL dari `x-forwarded-proto`, `x-forwarded-host`, dan path request.
 - Isinya data pribadi (alamat pembeli, nama pengirim transfer Moota), jadi **wajib di balik login** (nanti Zitadel lewat OIDC). Jangan dibuka ke publik.
 - Audit log: siapa yang melakukan replay dan kapan.
 - Samarkan header rahasia (`Authorization`, signature) di tampilan.
-- Retensi otomatis: event terkirim dihapus setelah 30 hari, DLQ disimpan lebih lama.
+- Retensi otomatis: event terkirim dihapus setelah 30 hari, DLQ setelah 90 hari (`Relay:Retention:DeliveredDays` dan `Relay:Retention:DeadDays`, `0` = simpan selamanya). Event yang belum terkirim tidak pernah dihapus. Sudah diterapkan sejak fase 1.
 
 ### Fan-out ke sandbox atau laptop (nanti)
 

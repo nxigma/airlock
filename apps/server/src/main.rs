@@ -17,6 +17,7 @@
 mod admin;
 mod health;
 mod providers;
+mod retention;
 mod routes;
 mod services;
 
@@ -87,6 +88,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .delivery_targets(delivery_url)
         .map_err(invalid_input)?;
     let admins = admin::AdminTokens::from_config(public.configuration()).map_err(invalid_input)?;
+    let retention =
+        retention::RetentionPolicy::from_config(public.configuration()).map_err(invalid_input)?;
 
     let storage = Storage::open(&database_path).await?;
     let signer = WebhookSigner::from_secret(&webhook_secret)?;
@@ -125,6 +128,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         move |_| Ok(updater.clone())
     });
+    if retention.is_enabled() {
+        let service = services::RetentionService::new(
+            storage.clone(),
+            metrics.clone(),
+            retention,
+            Duration::from_secs(60 * 60),
+        );
+        public
+            .services()
+            .add_background_service(move |_| Ok(service.clone()));
+    }
 
     // Internal listener: admin API, metrics, health and the telemetry stream.
     // Bind it to a private interface; never route it through the public proxy.

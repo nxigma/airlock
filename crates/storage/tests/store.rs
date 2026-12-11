@@ -348,3 +348,156 @@ async fn reports_queue_stats_and_pings() {
 
     storage.ping().await.unwrap();
 }
+
+async fn count(storage: &Storage, sql: &str) -> i64 {
+    sqlx::query_scalar(sql)
+        .fetch_one(storage.pool())
+        .await
+        .unwrap()
+}
+
+/// Insert an event, settle it at `settled_at_ms` with one delivery log, and
+/// return its id.
+async fn settled(storage: &Storage, body: &str, dead: bool, settled_at_ms: i64) -> domain::EventId {
+    let event = event(None, body.as_bytes(), 1_000);
+    storage.insert_event(&event).await.unwrap();
+    storage
+        .record_delivery(&DeliveryLog {
+            event_id: event.id.clone(),
+            attempt: 1,
+            started_at_ms: settled_at_ms,
+            finished_at_ms: settled_at_ms,
+            outcome: if dead {
+                DeliveryOutcome::Dead
+            } else {
+                DeliveryOutcome::Delivered
+            },
+            status_code: Some(if dead { 400 } else { 200 }),
+            error: None,
+        })
+        .await
+        .unwrap();
+    if dead {
+        storage
+            .mark_dead(&event.id, 1, settled_at_ms)
+            .await
+            .unwrap();
+    } else {
+        storage
+            .mark_delivered(&event.id, 1, settled_at_ms)
+            .await
+            .unwrap();
+    }
+    event.id
+}
+
+#[tokio::test]
+async fn purges_settled_events_past_their_cutoff_with_their_rows() {
+    let storage = Storage::open_in_memory().await.unwrap();
+
+    let old_delivered = settled(&storage, "old-delivered", false, 10_000).await;
+    let new_delivered = settled(&storage, "new-delivered", false, 50_000).await;
+    let old_dead = settled(&storage, "old-dead", true, 10_000).await;
+    let newer_dead = settled(&storage, "newer-dead", true, 30_000).await;
+    storage
+        .request_replay(&old_dead, "admin", 10_000)
+        .await
+        .unwrap();
+    storage.mark_dead(&old_dead, 1, 10_000).await.unwrap();
+    // Old but still awaiting delivery: never purged.
+    let pending = event(None, b"pending", 1);
+    storage.insert_event(&pending).await.unwrap();
+
+    let report = storage
+        .purge_settled(Some(20_000), Some(20_000))
+        .await
+        .unwrap();
+    assert_eq!(
+        report,
+        storage::PurgeReport {
+            delivered: 1,
+            dead: 1
+        }
+    );
+
+    for gone in [&old_delivered, &old_dead] {
+        assert!(storage.get_event(gone).await.unwrap().is_none());
+    }
+    for kept in [&new_delivered, &newer_dead, &pending.id] {
+        assert!(storage.get_event(kept).await.unwrap().is_some());
+    }
+    // Cascades: logs, audits and dedup keys of purged events are gone.
+    assert_eq!(
+        count(&storage, "SELECT COUNT(*) FROM delivery_logs").await,
+        2
+    );
+    assert_eq!(
+        count(&storage, "SELECT COUNT(*) FROM replay_audits").await,
+        0
+    );
+    assert_eq!(
+        count(&storage, "SELECT COUNT(*) FROM idempotency_keys").await,
+        3
+    );
+    // A purged event's body can be stored again.
+    assert!(matches!(
+        storage
+            .insert_event(&event(None, b"old-delivered", 60_000))
+            .await
+            .unwrap(),
+        InsertOutcome::Inserted { .. }
+    ));
+}
+
+#[tokio::test]
+async fn purge_keeps_a_status_without_a_cutoff() {
+    let storage = Storage::open_in_memory().await.unwrap();
+    settled(&storage, "delivered", false, 10_000).await;
+    settled(&storage, "dead", true, 10_000).await;
+
+    let report = storage.purge_settled(Some(20_000), None).await.unwrap();
+    assert_eq!(
+        report,
+        storage::PurgeReport {
+            delivered: 1,
+            dead: 0
+        }
+    );
+    assert_eq!(count_events(&storage).await, 1);
+}
+
+#[tokio::test]
+async fn purges_more_than_one_batch() {
+    let storage = Storage::open_in_memory().await.unwrap();
+    for i in 0..1_203 {
+        let event = event(None, format!("body-{i}").as_bytes(), 1_000);
+        storage.insert_event(&event).await.unwrap();
+        storage.mark_delivered(&event.id, 1, 10_000).await.unwrap();
+    }
+
+    let report = storage.purge_settled(Some(20_000), None).await.unwrap();
+    assert_eq!(report.delivered, 1_203);
+    assert_eq!(count_events(&storage).await, 0);
+}
+
+#[tokio::test]
+async fn purge_uses_the_status_index() {
+    let storage = Storage::open_in_memory().await.unwrap();
+    let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+        "EXPLAIN QUERY PLAN SELECT id FROM webhook_events
+         WHERE status = ? AND updated_at_ms < ? LIMIT ?",
+    )
+    .bind("DELIVERED")
+    .bind(1_i64)
+    .bind(500_i64)
+    .fetch_all(storage.pool())
+    .await
+    .unwrap();
+    let detail: Vec<_> = plan.into_iter().map(|row| row.3).collect();
+    assert!(
+        detail
+            .iter()
+            .any(|step| step.contains("idx_webhook_events_status_updated")),
+        "{detail:?}"
+    );
+}
