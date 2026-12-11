@@ -8,6 +8,7 @@ domain = { path = "../domain" }
 signing = { path = "../signing" }
 storage = { path = "../storage" }
 bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 http = "1"
 rustnx-http = "0.10.0"
 rustnx-telemetry = "0.10.0"

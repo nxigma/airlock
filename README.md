@@ -311,6 +311,24 @@ cd ui && npm ci && npm run dev     # http://localhost:5173/ui/, proxies /api
 npm run build                      # ui/dist, served with Admin__UiPath=ui/dist
 ```
 
+### Crash test
+
+`scripts/durability.py` starts the relay and a receiver, sends signed webhooks
+concurrently, and kills the relay with `SIGKILL` at random moments: while
+webhooks arrive, and while deliveries are in flight or waiting to be retried.
+Like a provider, it resends every webhook that got no 200. It passes when
+every webhook answered 200 was delivered with a valid signature and stored
+exactly once, and the database passes `PRAGMA integrity_check`. It runs in CI
+after changes on main and nightly (`.github/workflows/durability.yml`).
+
+```bash
+cargo build --release -p server
+python3 scripts/durability.py --binary target/release/server --baseline 3000
+```
+
+`SIGKILL` shows that a crashed process loses nothing the OS accepted. Surviving
+power loss also relies on `synchronous=FULL` and a disk that honours `fsync`.
+
 | Path | Contents |
 | ---- | -------- |
 | `apps/server` | HTTP host: listeners, routes, admin auth and sessions, UI API, health, background services |
@@ -321,6 +339,7 @@ npm run build                      # ui/dist, served with Admin__UiPath=ui/dist
 | `ui` | Admin UI (Vite, React, TypeScript) |
 | `deploy/docker` | Compose file and example configuration |
 | `docs/` | Requirements and architecture decision records |
+| `scripts/` | Crash test |
 
 ## License
 

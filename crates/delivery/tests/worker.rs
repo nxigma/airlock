@@ -520,3 +520,85 @@ async fn events_without_a_target_go_to_the_dlq() {
             .unwrap();
     assert!(error.unwrap().contains("no delivery URL"));
 }
+
+/// Answers only once `size` sends are in flight at the same time.
+struct BarrierSender {
+    barrier: tokio::sync::Barrier,
+}
+
+impl EnvelopeSender for BarrierSender {
+    fn send<'a>(&'a self, _envelope: &'a Envelope<'_>) -> SendFuture<'a> {
+        Box::pin(async move {
+            self.barrier.wait().await;
+            Ok(SendResponse::from(200))
+        })
+    }
+}
+
+#[tokio::test]
+async fn delivers_a_batch_concurrently() {
+    let storage = Storage::open_in_memory().await.unwrap();
+    for n in 0..5 {
+        seed(&storage, &format!("ORD-{n}"), T0).await;
+    }
+    let sender = Arc::new(BarrierSender {
+        barrier: tokio::sync::Barrier::new(5),
+    });
+    let worker = DeliveryWorker::new(
+        storage.clone(),
+        WebhookSigner::from_secret(SECRET).unwrap(),
+        sender as Arc<dyn EnvelopeSender>,
+        DeliveryTargets::new(Some(ERP_URL.to_owned())).unwrap(),
+    )
+    .with_batch_size(10)
+    .with_clock(|| T0);
+
+    // Sequential delivery would wait at the barrier forever.
+    let report = tokio::time::timeout(Duration::from_secs(5), worker.tick(T0))
+        .await
+        .expect("the batch was not delivered concurrently")
+        .unwrap();
+    assert_eq!(report.delivered, 5);
+}
+
+#[tokio::test]
+async fn drains_a_backlog_without_waiting_between_full_batches() {
+    let storage = Storage::open_in_memory().await.unwrap();
+    for n in 0..50 {
+        seed(&storage, &format!("ORD-{n}"), T0).await;
+    }
+    let sender = FakeSender::new([]);
+    let worker = Arc::new(
+        DeliveryWorker::new(
+            storage.clone(),
+            WebhookSigner::from_secret(SECRET).unwrap(),
+            sender.clone() as Arc<dyn EnvelopeSender>,
+            DeliveryTargets::new(Some(ERP_URL.to_owned())).unwrap(),
+        )
+        .with_batch_size(10)
+        .with_poll_interval(Duration::from_secs(60))
+        .with_clock(|| T0),
+    );
+
+    // Five full batches with a 60s poll interval: only possible if a full
+    // batch is followed by the next claim at once.
+    let stopping = CancellationToken::new();
+    let run = tokio::spawn({
+        let worker = Arc::clone(&worker);
+        let stopping = stopping.clone();
+        async move { worker.run(stopping).await }
+    });
+    let drained = tokio::time::timeout(Duration::from_secs(5), async {
+        while sender.sent().len() < 50 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    stopping.cancel();
+    run.await.unwrap().unwrap();
+    assert!(
+        drained.is_ok(),
+        "only {} of 50 delivered",
+        sender.sent().len()
+    );
+}

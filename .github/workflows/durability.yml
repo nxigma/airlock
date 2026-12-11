@@ -1,0 +1,71 @@
+name: Durability
+
+# Crash test (scripts/durability.py): SIGKILL the relay while webhooks arrive
+# and while deliveries are in flight, then check that every webhook answered
+# 200 was delivered and stored exactly once. Runs after changes to the Rust
+# code on main, nightly, and on demand.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'apps/**'
+      - 'crates/**'
+      - 'Cargo.lock'
+      - 'scripts/durability.py'
+      - '.github/workflows/durability.yml'
+  schedule:
+    - cron: '17 19 * * *' # 02:17 WIB
+  workflow_dispatch:
+    inputs:
+      events:
+        description: Webhooks sent during the crash phase
+        default: '3000'
+      kills:
+        description: SIGKILLs while sending
+        default: '8'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: durability-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  crash:
+    name: SIGKILL under load
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: durability
+
+      - name: build
+        run: cargo build --release --locked -p server
+
+      - name: crash test
+        env:
+          TMPDIR: ${{ runner.temp }}/durability
+          EVENTS: ${{ inputs.events || '3000' }}
+          KILLS: ${{ inputs.kills || '8' }}
+        run: |
+          mkdir -p "$TMPDIR"
+          python3 scripts/durability.py \
+            --binary target/release/server \
+            --baseline 3000 \
+            --events "$EVENTS" \
+            --kills "$KILLS"
+
+      - name: keep the evidence
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: durability-failure
+          path: ${{ runner.temp }}/durability
+          retention-days: 14

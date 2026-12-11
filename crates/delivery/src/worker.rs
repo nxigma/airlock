@@ -1,5 +1,6 @@
 //! The delivery loop: claim due events, sign, send, and apply retry rules.
 
+use futures_util::future::join_all;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -197,8 +198,9 @@ impl DeliveryWorker {
 
     /// Claim and deliver up to one batch of due events as of `now_ms`.
     ///
-    /// Per-event storage errors are logged and counted in
-    /// [`TickReport::errors`]; they do not abort the batch.
+    /// The batch is delivered concurrently, so one slow receiver holds up
+    /// nothing but its own event. Per-event storage errors are logged and
+    /// counted in [`TickReport::errors`]; they do not abort the batch.
     pub async fn tick(&self, now_ms: i64) -> Result<TickReport, DeliveryError> {
         let events = self.storage.claim_due(now_ms, self.batch_size).await?;
         let mut report = TickReport {
@@ -206,8 +208,9 @@ impl DeliveryWorker {
             ..TickReport::default()
         };
 
-        for event in &events {
-            match self.deliver_one(event).await {
+        let results = join_all(events.iter().map(|event| self.deliver_one(event))).await;
+        for (event, result) in events.iter().zip(results) {
+            match result {
                 Ok(AttemptResult::Delivered) => report.delivered += 1,
                 Ok(AttemptResult::Retried) => report.retried += 1,
                 Ok(AttemptResult::Dead) => report.dead += 1,
@@ -258,19 +261,33 @@ impl DeliveryWorker {
                 }
             }
 
-            match self.tick((self.clock)()).await {
-                Ok(report) if report.claimed > 0 => tracing::debug!(
-                    claimed = report.claimed,
-                    delivered = report.delivered,
-                    retried = report.retried,
-                    dead = report.dead,
-                    errors = report.errors,
-                    "delivery tick"
-                ),
-                Ok(_) => {}
-                Err(error) => tracing::error!(error = %error, "delivery tick failed"),
-            }
+            let full = match self.tick((self.clock)()).await {
+                Ok(report) => {
+                    if report.claimed > 0 {
+                        tracing::debug!(
+                            claimed = report.claimed,
+                            delivered = report.delivered,
+                            retried = report.retried,
+                            dead = report.dead,
+                            errors = report.errors,
+                            "delivery tick"
+                        );
+                    }
+                    report.claimed >= self.batch_size as usize
+                }
+                Err(error) => {
+                    tracing::error!(error = %error, "delivery tick failed");
+                    false
+                }
+            };
 
+            // A full batch means more may be due: claim again at once.
+            if full {
+                if stopping.is_cancelled() {
+                    return Ok(());
+                }
+                continue;
+            }
             tokio::select! {
                 () = stopping.cancelled() => return Ok(()),
                 () = tokio::time::sleep(self.poll_interval) => {}
