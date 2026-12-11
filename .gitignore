@@ -4,3 +4,4 @@ deploy/docker/config/
 *.db
 *.db-wal
 *.db-shm
+__pycache__/
