@@ -151,6 +151,7 @@ pub struct RetentionService {
     metrics: MetricsRegistry,
     policy: crate::retention::RetentionPolicy,
     interval: Duration,
+    live: crate::live::LiveFeed,
 }
 
 impl RetentionService {
@@ -159,12 +160,14 @@ impl RetentionService {
         metrics: MetricsRegistry,
         policy: crate::retention::RetentionPolicy,
         interval: Duration,
+        live: crate::live::LiveFeed,
     ) -> Self {
         Self {
             storage,
             metrics,
             policy,
             interval,
+            live,
         }
     }
 }
@@ -197,6 +200,7 @@ impl BackgroundService for RetentionService {
                                 dead = report.dead,
                                 "retention deleted settled events"
                             );
+                            this.live.purged(report.delivered, report.dead);
                         }
                     }
                     Err(error) => tracing::error!(error = %error, "retention purge failed"),

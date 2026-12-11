@@ -1,6 +1,7 @@
 import { useCallback, useState } from 'react';
 import { api, STATUSES, type Overview } from '../api';
 import { formatAge, href, StatusBadge, usePolling } from '../util';
+import { useDebounced, useLive } from '../live';
 
 export function OverviewPage() {
   const [data, setData] = useState<Overview | null>(null);
@@ -15,7 +16,10 @@ export function OverviewPage() {
       })
       .catch((err: Error) => setError(err.message));
   }, []);
-  usePolling(load, 10_000, []);
+  // Live messages trigger a reload; the slow poll keeps the ages current.
+  usePolling(load, 30_000, []);
+  const reload = useDebounced(load, 400);
+  useLive(reload);
 
   if (!data) return <p className="muted">{error ?? 'Loading…'}</p>;
 
@@ -32,7 +36,7 @@ export function OverviewPage() {
       <div className="page-head">
         <h2>Overview</h2>
         <span className="muted small">
-          v{data.version} · refreshes every 10s{error ? ` · ${error}` : ''}
+          v{data.version}{error ? ` · ${error}` : ''}
         </span>
       </div>
 

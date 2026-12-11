@@ -40,6 +40,7 @@ pub async fn ingest_webhook(
     FromServices(storage): FromServices<Storage>,
     FromServices(registry): FromServices<ProviderRegistry>,
     FromServices(metrics): FromServices<MetricsRegistry>,
+    FromServices(live): FromServices<crate::live::LiveFeed>,
 ) -> WebResult<WebResponse> {
     let Some(name) = ctx.param("provider") else {
         return Ok(Results::not_found("unknown provider"));
@@ -108,6 +109,7 @@ pub async fn ingest_webhook(
         &entry.provider,
         &storage,
         &metrics,
+        &live,
     )
     .await
 }
@@ -134,6 +136,7 @@ pub async fn replay_event(
     ctx: RequestContext,
     FromServices(storage): FromServices<Storage>,
     FromServices(admins): FromServices<AdminTokens>,
+    FromServices(live): FromServices<crate::live::LiveFeed>,
 ) -> WebResult<WebResponse> {
     let actor = match admins.authenticate(ctx.header("authorization")) {
         Ok(actor) => actor,
@@ -155,14 +158,17 @@ pub async fn replay_event(
         .request_replay(&event_id, actor, crate::unix_now_ms())
         .await
     {
-        Ok(audit) => Results::json(
-            StatusCode::OK,
-            &json!({
-                "event_id": audit.event_id.as_str(),
-                "actor": audit.actor,
-                "requested_at_ms": audit.requested_at_ms,
-            }),
-        ),
+        Ok(audit) => {
+            live.replayed(audit.event_id.as_str(), &audit.actor);
+            Results::json(
+                StatusCode::OK,
+                &json!({
+                    "event_id": audit.event_id.as_str(),
+                    "actor": audit.actor,
+                    "requested_at_ms": audit.requested_at_ms,
+                }),
+            )
+        }
         Err(StorageError::NotFound(_)) => Ok(Results::not_found("event not found")),
         Err(error) => Ok(Results::problem(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -179,6 +185,7 @@ async fn accept(
     provider: &Provider,
     storage: &Storage,
     metrics: &MetricsRegistry,
+    live: &crate::live::LiveFeed,
 ) -> WebResult<WebResponse> {
     let mut event = WebhookEvent::with_default_deadline(
         provider.clone(),
@@ -194,6 +201,7 @@ async fn accept(
     match storage.insert_event(&event).await {
         Ok(InsertOutcome::Inserted { id }) => {
             count(metrics, provider, "accepted");
+            live.ingested(&event);
             tracing::info!(
                 event_id = id.as_str(),
                 provider = provider.as_str(),

@@ -6,6 +6,7 @@ import { OverviewPage } from './pages/Overview';
 import { EventsPage } from './pages/Events';
 import { EventPage } from './pages/Event';
 import { href, useRoute } from './util';
+import { startLive, stopLive, useLiveState } from './live';
 import './style.css';
 
 type Session = { state: 'loading' } | { state: 'out' } | { state: 'in'; actor: string };
@@ -26,6 +27,11 @@ function App() {
     await api.signOut().catch(() => {});
     setSession({ state: 'out' });
   }, []);
+
+  useEffect(() => {
+    if (session.state === 'in') startLive();
+    else stopLive();
+  }, [session.state]);
 
   if (session.state === 'loading') return <div className="center muted">Loading…</div>;
   if (session.state === 'out') {
@@ -54,6 +60,7 @@ function App() {
           </a>
         </nav>
         <div className="who">
+          <LiveIndicator />
           <span className="muted">{session.actor}</span>
           <button className="link" onClick={signOut}>
             Sign out
@@ -70,6 +77,17 @@ function App() {
         )}
       </main>
     </>
+  );
+}
+
+function LiveIndicator() {
+  const state = useLiveState();
+  const label = state === 'live' ? 'Live' : state === 'connecting' ? 'Reconnecting…' : 'Offline';
+  return (
+    <span className={`live live-${state}`} title="Updates stream from the relay as they happen">
+      <span className="dot" />
+      {label}
+    </span>
   );
 }
 

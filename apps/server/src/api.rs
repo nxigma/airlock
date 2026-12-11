@@ -9,14 +9,15 @@ use base64::engine::general_purpose::STANDARD;
 use domain::{EventId, EventStatus};
 use http::{Method, StatusCode};
 use rustnx::web::{
-    FromBody, FromQuery, FromServices, RequestContext, Results, WebResponse, WebResult,
-    append_set_cookie,
+    FromBody, FromQuery, FromServices, IntoResponse, RequestContext, Results, WebResponse,
+    WebResult, append_set_cookie,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use storage::{EventCursor, EventFilter, EventSummary, Storage, StorageError};
 
 use crate::admin::{AdminTokens, AuthError};
+use crate::live::LiveFeed;
 use crate::providers::ProviderRegistry;
 use crate::session::{CSRF_HEADER, Sessions};
 
@@ -179,6 +180,24 @@ pub async fn overview(
     )
 }
 
+// ---- live feed --------------------------------------------------------------
+
+/// `GET /api/stream`: Server-Sent Events with `ingested`, `attempt`,
+/// `replayed`, `dlq_replayed` and `purged` messages (ids, statuses and counts
+/// only). Ends when the client disconnects or the server shuts down.
+pub async fn stream(
+    ctx: RequestContext,
+    FromServices(admins): FromServices<AdminTokens>,
+    FromServices(sessions): FromServices<Sessions>,
+    FromServices(live): FromServices<LiveFeed>,
+) -> WebResult<WebResponse> {
+    authorized!(ctx, admins, sessions);
+    Results::sse_from_broadcast(live.subscribe())
+        .with_keep_alive(std::time::Duration::from_secs(15))
+        .with_cancellation(ctx.cancellation_token().clone())
+        .into_response()
+}
+
 // ---- events -----------------------------------------------------------------
 
 #[derive(Deserialize, Default)]
@@ -321,6 +340,7 @@ pub async fn replay_event(
     FromServices(admins): FromServices<AdminTokens>,
     FromServices(sessions): FromServices<Sessions>,
     FromServices(storage): FromServices<Storage>,
+    FromServices(live): FromServices<LiveFeed>,
 ) -> WebResult<WebResponse> {
     let caller = authorized!(ctx, admins, sessions);
     let Some(id) = ctx.param("id") else {
@@ -338,6 +358,7 @@ pub async fn replay_event(
                 actor = caller.actor.as_str(),
                 "replay requested"
             );
+            live.replayed(id.as_str(), &caller.actor);
             Results::json(
                 StatusCode::OK,
                 &json!({
@@ -364,6 +385,7 @@ pub async fn replay_dead(
     FromServices(admins): FromServices<AdminTokens>,
     FromServices(sessions): FromServices<Sessions>,
     FromServices(storage): FromServices<Storage>,
+    FromServices(live): FromServices<LiveFeed>,
     FromBody(body): FromBody<ReplayDead>,
 ) -> WebResult<WebResponse> {
     let caller = authorized!(ctx, admins, sessions);
@@ -380,6 +402,7 @@ pub async fn replay_dead(
                 requeued,
                 "DLQ replay requested"
             );
+            live.dlq_replayed(provider.as_deref(), requeued);
             Results::json(StatusCode::OK, &json!({ "requeued": requeued }))
         }
         Err(error) => Ok(storage_error(&error)),

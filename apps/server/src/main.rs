@@ -17,6 +17,7 @@
 mod admin;
 mod api;
 mod health;
+mod live;
 mod providers;
 mod retention;
 mod routes;
@@ -112,9 +113,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let signer = WebhookSigner::from_secret(&webhook_secret)?;
     let sender: Arc<dyn EnvelopeSender> = Arc::new(HttpEnvelopeSender::new());
     let metrics = MetricsRegistry::new();
+    let feed = live::LiveFeed::new();
     let worker = Arc::new(
-        DeliveryWorker::new(storage.clone(), signer, sender, targets)
-            .with_observer(services::MetricsObserver::new(metrics.clone())),
+        DeliveryWorker::new(storage.clone(), signer, sender, targets).with_observer(
+            live::Observers(vec![
+                Box::new(services::MetricsObserver::new(metrics.clone())),
+                Box::new(feed.clone()),
+            ]),
+        ),
     );
 
     let mut telemetry_options = TelemetryOptions::default();
@@ -127,6 +133,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .services()
         .add_instance(storage.clone())
         .add_instance(registry.clone())
+        .add_instance(feed.clone())
         .add_instance(metrics.clone())
         .add_instance(telemetry_options.clone())
         .add_instance(telemetry.clone());
@@ -151,6 +158,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             metrics.clone(),
             retention,
             Duration::from_secs(60 * 60),
+            feed.clone(),
         );
         public
             .services()
@@ -164,6 +172,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .add_instance(storage.clone())
         .add_instance(admins.clone())
         .add_instance(sessions)
+        .add_instance(feed.clone())
         .add_instance(registry)
         .add_instance(metrics.clone())
         .add_instance(telemetry_options)
@@ -196,6 +205,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     internal.map_get("/api/events/:id", api::event_detail)?;
     internal.map_post("/api/events/:id/replay", api::replay_event)?;
     internal.map_post("/api/dlq/replay", api::replay_dead)?;
+    internal.map_get("/api/stream", api::stream)?;
     match &ui_path {
         Some(path) if !admins.is_enabled() => {
             tracing::info!(

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api, ApiError, type EventDetail } from '../api';
 import { formatRelative, formatTime, href, StatusBadge } from '../util';
+import { useDebounced, useLive } from '../live';
 
 export function EventPage({ id }: { id: string }) {
   const [event, setEvent] = useState<EventDetail | null>(null);
@@ -24,6 +25,14 @@ export function EventPage({ id }: { id: string }) {
     setNotice(null);
     load();
   }, [load]);
+
+  const reload = useDebounced(load, 250);
+  useLive((message) => {
+    if (message.kind === 'resync' || message.kind === 'dlq_replayed') reload();
+    else if ((message.kind === 'attempt' || message.kind === 'replayed') && message.data.id === id) {
+      reload();
+    } else if (message.kind === 'purged') reload();
+  });
 
   async function replay() {
     if (!window.confirm('Requeue this event for delivery?')) return;

@@ -54,7 +54,8 @@ provider ──► airlock-relay ───────────────�
   awaiting delivery are never deleted.
 - **Admin UI** on the internal port: queue overview, events with filters,
   event detail (body, provider headers, every delivery attempt, replays), and
-  replay of one event or a whole DLQ. Sign in with an admin token.
+  replay of one event or a whole DLQ. Updates live over Server-Sent Events.
+  Sign in with an admin token.
 - **Replay** from the admin API. It needs a bearer token, and every replay is
   recorded with its actor.
 - **Observability.** Prometheus metrics, health checks (`Degraded`/`Unhealthy`
@@ -261,6 +262,7 @@ must also send `X-Airlock-Request: 1` (CSRF protection).
 | `GET` | `/api/events/:id` | Body, provider headers, delivery attempts, replays, trace id |
 | `POST` | `/api/events/:id/replay` | Requeue one event |
 | `POST` | `/api/dlq/replay` | `{"provider"?}` → requeue the whole DLQ, or one provider's. Returns `{"requeued"}`. |
+| `GET` | `/api/stream` | Server-Sent Events: `ingested`, `attempt`, `replayed`, `dlq_replayed`, `purged`. Ids, statuses and counts only, never bodies or headers. |
 
 ### Metrics
 

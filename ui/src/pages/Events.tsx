@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api, STATUSES, type EventSummary } from '../api';
 import { formatBytes, formatRelative, formatTime, href, navigate, StatusBadge } from '../util';
+import { useDebounced, useLive } from '../live';
 
 const RANGES: Record<string, number | undefined> = {
   '1h': 60 * 60_000,
@@ -56,6 +57,58 @@ export function EventsPage({ params }: { params: URLSearchParams }) {
     setNotice(null);
     load();
   }, [load]);
+
+  // Live updates: new events appear on top, rows change status in place.
+  // Anything that cannot be applied locally reloads the first page, but only
+  // while no further pages are loaded, so "Load more" results are kept.
+  const [fresh, setFresh] = useState<Set<string>>(new Set());
+  const [, tick] = useState(0);
+  useEffect(() => {
+    const timer = window.setInterval(() => tick((n) => n + 1), 5_000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const reload = useDebounced(() => load(), 500);
+  const firstPageOnly = events.length <= 50;
+  const matches = (event: { provider: string; status: string }) =>
+    (!provider || event.provider === provider) && (!status || event.status === status);
+
+  useLive((message) => {
+    switch (message.kind) {
+      case 'ingested':
+        if (!matches(message.data)) return;
+        setEvents((current) =>
+          current.some((e) => e.id === message.data.id) ? current : [message.data, ...current],
+        );
+        setFresh((current) => new Set(current).add(message.data.id));
+        return;
+      case 'attempt':
+      case 'replayed': {
+        const update = message.data;
+        const patch: Partial<EventSummary> =
+          message.kind === 'attempt'
+            ? {
+                status: message.data.status,
+                attempts: message.data.attempts,
+                last_status_code: message.data.last_status_code,
+                last_error: message.data.last_error,
+                next_retry_at_ms: message.data.next_retry_at_ms,
+              }
+            : { status: message.data.status, attempts: 0, next_retry_at_ms: null };
+        if (events.some((event) => event.id === update.id)) {
+          setEvents((current) =>
+            current.map((event) => (event.id === update.id ? { ...event, ...patch } : event)),
+          );
+        } else if (status && update.status === status && firstPageOnly) {
+          // Now matches this view (for example, a newly dead event on the
+          // DLQ page) but is not in the list yet.
+          reload();
+        }
+        return;
+      }
+      default:
+        if (firstPageOnly) reload();
+    }
+  });
 
   const setFilter = (next: Record<string, string>) =>
     navigate('/events', { status, provider, range: range === 'all' ? undefined : range, ...next });
@@ -133,7 +186,11 @@ export function EventsPage({ params }: { params: URLSearchParams }) {
           </thead>
           <tbody>
             {events.map((event) => (
-              <tr key={event.id} onClick={() => navigate(`/events/${event.id}`)}>
+              <tr
+                key={event.id}
+                className={fresh.has(event.id) ? 'fresh' : undefined}
+                onClick={() => navigate(`/events/${event.id}`)}
+              >
                 <td title={formatTime(event.received_at_ms)}>
                   <a href={href(`/events/${event.id}`)}>{formatRelative(event.received_at_ms)}</a>
                 </td>

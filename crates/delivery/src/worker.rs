@@ -29,6 +29,10 @@ pub struct AttemptRecord<'a> {
     /// `true` when a retryable failure exhausted the budget (moved to DLQ).
     pub exhausted: bool,
     pub status_code: Option<u16>,
+    /// Transport error, when the attempt got no response.
+    pub error: Option<&'a str>,
+    /// When the next attempt is due, for an attempt that will be retried.
+    pub next_retry_at_ms: Option<i64>,
     pub duration_ms: i64,
 }
 
@@ -310,6 +314,8 @@ impl DeliveryWorker {
                 outcome: DeliveryOutcome::Dead,
                 exhausted: false,
                 status_code: None,
+                error: Some("no delivery URL configured"),
+                next_retry_at_ms: None,
                 duration_ms: 0,
             });
             return Ok(AttemptResult::Dead);
@@ -387,13 +393,16 @@ impl DeliveryWorker {
             .clone()
             .or_else(|| status_code.map(|status| format!("HTTP {status}")))
             .unwrap_or_default();
-        let report = |outcome: DeliveryOutcome, exhausted: bool| {
+        let error_text = error.clone();
+        let report = |outcome: DeliveryOutcome, exhausted: bool, next_retry_at_ms: Option<i64>| {
             self.observer.on_attempt(&AttemptRecord {
                 event,
                 attempt,
                 outcome,
                 exhausted,
                 status_code,
+                error: error_text.as_deref(),
+                next_retry_at_ms,
                 duration_ms,
             });
         };
@@ -424,7 +433,7 @@ impl DeliveryWorker {
                     duration_ms,
                     "delivered"
                 );
-                report(outcome, false);
+                report(outcome, false, None);
                 Ok(AttemptResult::Delivered)
             }
             DeliveryOutcome::Dead => {
@@ -439,7 +448,7 @@ impl DeliveryWorker {
                     reason = reason.as_str(),
                     "receiver refused the event; moved to the DLQ"
                 );
-                report(outcome, false);
+                report(outcome, false, None);
                 Ok(AttemptResult::Dead)
             }
             DeliveryOutcome::Retry => {
@@ -464,7 +473,7 @@ impl DeliveryWorker {
                             retry_in_ms = next_retry_at_ms.saturating_sub(finished_at_ms),
                             "delivery failed; will retry"
                         );
-                        report(outcome, false);
+                        report(outcome, false, Some(next_retry_at_ms));
                         Ok(AttemptResult::Retried)
                     }
                     RetrySchedule::Exhausted => {
@@ -479,7 +488,7 @@ impl DeliveryWorker {
                             reason = reason.as_str(),
                             "delivery deadline passed; moved to the DLQ"
                         );
-                        report(outcome, true);
+                        report(outcome, true, None);
                         Ok(AttemptResult::Dead)
                     }
                 }
