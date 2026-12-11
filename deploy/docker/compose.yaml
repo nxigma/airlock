@@ -3,7 +3,11 @@
 #   cd deploy/docker
 #   mkdir -p config && cp appsettings.Production.example.json config/appsettings.Production.json
 #   cp .env.example .env        # fill in secrets
-#   docker compose up -d --build
+#   docker compose pull && docker compose up -d
+#
+# The published image is ghcr.io/nxigma/airlock (:main follows main, :1.2.3
+# for releases). Pin one with AIRLOCK_IMAGE in .env. To build from this
+# checkout instead: docker compose up -d --build
 #
 # Add a provider: add a section under "Providers" in the config file and its
 # Providers__<name>__Secret line in .env, then `docker compose up -d`.
@@ -13,7 +17,7 @@ services:
     build:
       context: ../..
       dockerfile: Dockerfile
-    image: airlock-relay:latest
+    image: ${AIRLOCK_IMAGE:-ghcr.io/nxigma/airlock:main}
     restart: unless-stopped
     env_file: .env
     ports:

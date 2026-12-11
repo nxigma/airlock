@@ -70,8 +70,19 @@ cp .env.example .env
 
 # Fill in .env (secrets) and config/appsettings.Production.json (providers,
 # DeliveryUrl). Generate secrets with e.g. `openssl rand -hex 32`.
-docker compose up -d --build
+docker compose pull && docker compose up -d
 ```
+
+The image is published to GHCR by CI:
+
+| Tag | Follows |
+| --- | ------- |
+| `ghcr.io/nxigma/airlock:main` | The `main` branch |
+| `ghcr.io/nxigma/airlock:1.2.3`, `:1.2`, `:latest` | Release tags `v1.2.3` |
+| `ghcr.io/nxigma/airlock:sha-<short>` | One commit |
+
+Pin a tag with `AIRLOCK_IMAGE=ghcr.io/nxigma/airlock:<tag>` in `.env`, or
+build from the checkout with `docker compose up -d --build`.
 
 Then point each provider's webhook at
 `https://<your-domain>/webhooks/<provider>` through a TLS reverse proxy such as
