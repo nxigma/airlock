@@ -47,6 +47,18 @@ jobs:
       - name: test
         run: cargo test --workspace --locked
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: UI typecheck and build
+        working-directory: ui
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+
   image:
     name: Docker image
     needs: check
@@ -94,6 +106,7 @@ jobs:
             -e Relay__DeliveryUrl=http://127.0.0.1:9/unused \
             -e Providers__smoke__Secret=smoke-secret \
             -e Providers__smoke__SignatureHeader=x-signature \
+            -e Admin__Tokens__ci="$(openssl rand -hex 32)" \
             -p 127.0.0.1:8080:8080 -p 127.0.0.1:9090:9090 \
             airlock-relay:ci
           for i in $(seq 1 30); do
@@ -112,6 +125,13 @@ jobs:
           # A webhook with a wrong signature is refused.
           code="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'x-signature: deadbeef' -d '{}' http://127.0.0.1:8080/webhooks/smoke)"
           [ "$code" = 401 ] || { echo "::error::badly signed webhook answered $code"; exit 1; }
+          # The admin UI is bundled and served on the internal port only.
+          curl -fsS http://127.0.0.1:9090/ui/ | grep -q '<div id="root">' \
+            || { echo "::error::admin UI not served"; exit 1; }
+          code="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/ui/)"
+          [ "$code" = 404 ] || { echo "::error::public /ui/ answered $code"; exit 1; }
+          code="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:9090/api/overview)"
+          [ "$code" = 401 ] || { echo "::error::unauthenticated /api/overview answered $code"; exit 1; }
           docker stop airlock-smoke >/dev/null
           echo "Image size: $(docker image inspect -f '{{.Size}}' airlock-relay:ci | numfmt --to=iec)"
 

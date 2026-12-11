@@ -73,6 +73,12 @@ impl AdminTokens {
         })
     }
 
+    /// Whether `actor` still has a configured token.
+    #[must_use]
+    pub fn has_actor(&self, actor: &str) -> bool {
+        self.entries.iter().any(|(name, _)| name == actor)
+    }
+
     /// Whether any token is configured.
     #[must_use]
     pub fn is_enabled(&self) -> bool {
@@ -94,8 +100,19 @@ impl AdminTokens {
                 let (scheme, token) = value.split_once(' ')?;
                 scheme.eq_ignore_ascii_case("bearer").then(|| token.trim())
             })
-            .filter(|token| !token.is_empty())
             .ok_or(AuthError::Unauthorized)?;
+        self.authenticate_token(token)
+    }
+
+    /// Resolve the actor for a bare token, e.g. one typed into the UI login.
+    pub fn authenticate_token(&self, token: &str) -> Result<&str, AuthError> {
+        if !self.is_enabled() {
+            return Err(AuthError::Disabled);
+        }
+        let token = token.trim();
+        if token.is_empty() {
+            return Err(AuthError::Unauthorized);
+        }
         let presented = sha256_hex(token.as_bytes());
 
         let mut matched = None;

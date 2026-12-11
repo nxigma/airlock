@@ -4,6 +4,7 @@
 //! `synchronous=FULL`, and providers only receive a 2xx after the event has
 //! been committed.
 
+mod browse;
 mod error;
 
 use std::path::Path;
@@ -16,6 +17,9 @@ use domain::{
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
 
+pub use browse::{
+    DeliveryAttempt, EventCursor, EventFilter, EventPage, EventSummary, MAX_PAGE, StatusCount,
+};
 pub use error::StorageError;
 
 const EVENT_COLUMNS: &str = "id, provider, provider_event_id, raw_body, received_at_ms, \
@@ -31,6 +35,11 @@ const MIGRATIONS: &[&str] = &[
     // Not a partial index: SQLite cannot match one against `status = ?`.
     "CREATE INDEX IF NOT EXISTS idx_webhook_events_status_updated
          ON webhook_events (status, updated_at_ms);",
+    // 3: the admin UI lists events newest first, optionally by status.
+    "CREATE INDEX IF NOT EXISTS idx_webhook_events_received
+         ON webhook_events (received_at_ms, id);
+     CREATE INDEX IF NOT EXISTS idx_webhook_events_status_received
+         ON webhook_events (status, received_at_ms, id);",
 ];
 
 /// Rows deleted per statement by [`Storage::purge_settled`], so one purge

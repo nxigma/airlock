@@ -15,11 +15,13 @@
 //! `Relay__WebhookSecret=whsec_...`.
 
 mod admin;
+mod api;
 mod health;
 mod providers;
 mod retention;
 mod routes;
 mod services;
+mod session;
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -90,6 +92,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let admins = admin::AdminTokens::from_config(public.configuration()).map_err(invalid_input)?;
     let retention =
         retention::RetentionPolicy::from_config(public.configuration()).map_err(invalid_input)?;
+    let secure_cookie = match public.configuration().get_string("Admin:SecureCookie") {
+        Some(value) if !value.trim().is_empty() => value.trim().parse::<bool>().map_err(|_| {
+            invalid_input(format!(
+                "Admin:SecureCookie must be true or false, got {value:?}"
+            ))
+        })?,
+        _ => true,
+    };
+    let sessions = session::Sessions::new(secure_cookie).map_err(invalid_input)?;
+    // The built admin UI (ui/dist). The image sets /app/ui.
+    let ui_path = public
+        .configuration()
+        .get_string("Admin:UiPath")
+        .map(|path| path.trim().to_owned())
+        .filter(|path| !path.is_empty());
 
     let storage = Storage::open(&database_path).await?;
     let signer = WebhookSigner::from_secret(&webhook_secret)?;
@@ -109,7 +126,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     public
         .services()
         .add_instance(storage.clone())
-        .add_instance(registry)
+        .add_instance(registry.clone())
         .add_instance(metrics.clone())
         .add_instance(telemetry_options.clone())
         .add_instance(telemetry.clone());
@@ -146,6 +163,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .services()
         .add_instance(storage.clone())
         .add_instance(admins.clone())
+        .add_instance(sessions)
+        .add_instance(registry)
         .add_instance(metrics.clone())
         .add_instance(telemetry_options)
         .add_instance(telemetry);
@@ -169,6 +188,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     internal.map_metrics("/metrics")?;
     internal.map_telemetry("/_rustnx/telemetry")?;
     internal.map_post("/admin/events/:id/replay", routes::replay_event)?;
+    internal.map_post("/api/session", api::sign_in)?;
+    internal.map_get("/api/session", api::current_session)?;
+    internal.map_delete("/api/session", api::sign_out)?;
+    internal.map_get("/api/overview", api::overview)?;
+    internal.map_get("/api/events", api::list_events)?;
+    internal.map_get("/api/events/:id", api::event_detail)?;
+    internal.map_post("/api/events/:id/replay", api::replay_event)?;
+    internal.map_post("/api/dlq/replay", api::replay_dead)?;
+    match &ui_path {
+        Some(path) if !admins.is_enabled() => {
+            tracing::info!(
+                path = path.as_str(),
+                "admin UI not served: no Admin:Tokens configured"
+            );
+        }
+        Some(path) if std::path::Path::new(path).join("index.html").is_file() => {
+            internal.map_static("/ui", path)?;
+            internal.map_get("/", redirect_to_ui)?;
+        }
+        Some(path) => {
+            tracing::warn!(
+                path = path.as_str(),
+                "Admin:UiPath has no index.html; admin UI not served"
+            );
+        }
+        None => {}
+    }
     internal.map_get("/health/live", live)?;
     internal.map_health_checks_with(
         "/health/ready",
@@ -220,6 +266,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     public??;
     internal??;
     Ok(())
+}
+
+async fn redirect_to_ui() -> rustnx::web::WebResult<rustnx::web::WebResponse> {
+    let mut response = Results::status(StatusCode::FOUND);
+    response.headers_mut().insert(
+        http::header::LOCATION,
+        http::HeaderValue::from_static("/ui/"),
+    );
+    Ok(response)
 }
 
 async fn live() -> rustnx::web::WebResult<rustnx::web::WebResponse> {

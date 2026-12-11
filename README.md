@@ -52,6 +52,9 @@ provider ──► airlock-relay ───────────────�
 - **Retention.** Events hold personal data, so delivered events are deleted
   after 30 days and DLQ events after 90, each configurable. Events still
   awaiting delivery are never deleted.
+- **Admin UI** on the internal port: queue overview, events with filters,
+  event detail (body, provider headers, every delivery attempt, replays), and
+  replay of one event or a whole DLQ. Sign in with an admin token.
 - **Replay** from the admin API. It needs a bearer token, and every replay is
   recorded with its actor.
 - **Observability.** Prometheus metrics, health checks (`Degraded`/`Unhealthy`
@@ -126,6 +129,8 @@ Secrets are never written to the database.
 | `Relay:DeliveryUrl` | none | Default backend endpoint, for providers without their own `DeliveryUrl`. Redirects are **not** followed. Startup fails if any provider ends up with no URL. |
 | `Relay:Retention:DeliveredDays` | `30` | Days a delivered event is kept after delivery, with its delivery logs. `0` keeps it forever. |
 | `Relay:Retention:DeadDays` | `90` | Days a DLQ event is kept, so there is time to replay it. `0` keeps it forever. |
+| `Admin:UiPath` | none | Directory of the built admin UI (`ui/dist`). The image sets `/app/ui`. Served only when admin tokens are configured. |
+| `Admin:SecureCookie` | `true` | Marks the UI session cookie `Secure`. Browsers accept it on `https://` and on `http://localhost` (an SSH tunnel). Set `false` only to reach the UI over plain HTTP on another host, such as a Tailscale IP. |
 | `Admin:Tokens:<actor>` | none | Bearer token for the admin API, at least 32 characters. The key is the name recorded in the audit log. With no tokens, the admin API is disabled. |
 
 ### Providers
@@ -231,6 +236,32 @@ curl -X POST http://127.0.0.1:9090/admin/events/<event-id>/replay \
   -H "Authorization: Bearer $ADMIN_TOKEN"
 ```
 
+### Admin UI and its API
+
+Open `http://<internal-host>:9090/` (it redirects to `/ui/`) and sign in with
+an `Admin:Tokens:<actor>` token. Over an SSH tunnel:
+`ssh -L 9090:127.0.0.1:9090 <server>`, then `http://localhost:9090/`.
+
+Signing in exchanges the token for a session cookie (`HttpOnly`,
+`SameSite=Strict`, 12 hours). The cookie is signed with a key generated at
+startup, so a restart signs everyone out. Removing a token from the
+configuration ends its sessions too.
+
+The UI uses these endpoints. Each needs the session cookie or
+`Authorization: Bearer <token>`. With the cookie, requests that change state
+must also send `X-Airlock-Request: 1` (CSRF protection).
+
+| Method | Path | Description |
+| ------ | ---- | ----------- |
+| `POST` | `/api/session` | `{"token"}` → sets the session cookie |
+| `GET` | `/api/session` | `{"actor"}` of the current session |
+| `DELETE` | `/api/session` | Sign out |
+| `GET` | `/api/overview` | Queue state, counts per provider and status, configured providers |
+| `GET` | `/api/events` | `?status=&provider=&from_ms=&to_ms=&cursor=&limit=` (newest first, up to 200 per page). Returns `{"events", "next_cursor"}`. |
+| `GET` | `/api/events/:id` | Body, provider headers, delivery attempts, replays, trace id |
+| `POST` | `/api/events/:id/replay` | Requeue one event |
+| `POST` | `/api/dlq/replay` | `{"provider"?}` → requeue the whole DLQ, or one provider's. Returns `{"requeued"}`. |
+
 ### Metrics
 
 | Metric | Type |
@@ -272,15 +303,20 @@ cargo test --workspace
 
 # Run locally with apps/server/appsettings.json (development values only)
 cd apps/server && cargo run
+
+# Admin UI (Vite + React + TypeScript), with the relay running on :9090
+cd ui && npm ci && npm run dev     # http://localhost:5173/ui/, proxies /api
+npm run build                      # ui/dist, served with Admin__UiPath=ui/dist
 ```
 
 | Path | Contents |
 | ---- | -------- |
-| `apps/server` | HTTP host: listeners, routes, admin auth, health, background services |
+| `apps/server` | HTTP host: listeners, routes, admin auth and sessions, UI API, health, background services |
 | `crates/domain` | Pure types and rules: events, statuses, retry policy, trace context |
 | `crates/signing` | Provider verification (config-driven) and Standard Webhooks signing |
 | `crates/storage` | SQLite queue, deduplication, migrations |
 | `crates/delivery` | Delivery worker and HTTP sender |
+| `ui` | Admin UI (Vite, React, TypeScript) |
 | `deploy/docker` | Compose file and example configuration |
 | `docs/` | Requirements and architecture decision records |
 

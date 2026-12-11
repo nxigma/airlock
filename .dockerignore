@@ -8,3 +8,5 @@ target/
 *.db-wal
 *.db-shm
 deploy/docker/config/
+ui/node_modules/
+ui/dist/

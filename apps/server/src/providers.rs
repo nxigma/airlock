@@ -128,6 +128,14 @@ impl ProviderRegistry {
     pub fn get(&self, name: &str) -> Option<&ProviderEntry> {
         self.entries.get(&name.to_ascii_lowercase())
     }
+
+    /// Configured provider names, sorted.
+    #[must_use]
+    pub fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.entries.keys().cloned().collect();
+        names.sort();
+        names
+    }
 }
 
 fn parse_spec(section: &ConfigurationSection) -> Result<SignatureSpec, BoxError> {
